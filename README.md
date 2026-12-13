@@ -17,7 +17,7 @@
 - **LRC 편집**: 미리보기 영역에서 타임스탬프/가사 직접 편집 (포커스 아웃 시 `[시간]` 변경분만큼 같은 줄의 `<시간>` 자동 이동)
 - **자막 블록 크기 조절**: 파형 아래 자막 레인에서 블록 선택 후 좌우 끝 핸들을 드래그하면 `[시간]`/`<시간>`이 자동 갱신
 - **노래방 미리보기**: 재생 + 가사 오버레이 (현재 단어 하이라이트)
-- **타이밍 오프셋 조정**: 전체 타이밍 ±5000ms 미세 조정
+- **타이밍 오프셋 조정**: 전체 타이밍 ±5000ms / 선택한 줄 ±5000ms 미세 조정 (스핀박스 단위 10ms) + "노래 시작 자동 맞춤" 버튼으로 자동 싱크
 - **재생 속도 조절**: 0.5x ~ 1.5x
 - **키보드 컨트롤**: Space(재생/정지), ←/→(±5초)
 - **LRC 비교**: 원본 vs 수정 LRC 비교 + unified diff
@@ -158,7 +158,7 @@ Audacity 스타일 멀티트랙 편집기. 보컬(1번)과 반주(2번) 파형�
 
 | 변수 | 설명 | 기본값 |
 |---|---|---|
-| `TRANSCRIPTION_ENGINE` | `none` / `whisper` / `qwen-asr` | `none` |
+| `TRANSCRIPTION_ENGINE` | `none` / `faster-whisper` / `qwen-asr` | `none` |
 | `TIMING_ENGINE` | `qwen-forced-aligner` / `stable-ts` | `qwen-forced-aligner` |
 | `MODEL_NAME` | 전사용 모델 (Qwen3-ASR 또는 Whisper) | `Qwen/Qwen3-ForcedAligner-0.6B` |
 | `FORCED_ALIGNER_MODEL` | Qwen 정렬 모델 | `Qwen/Qwen3-ForcedAligner-0.6B` |
@@ -286,8 +286,8 @@ Studio는 `http://127.0.0.1:8791/mcp`로 로컬 MCP 서버를 띄웁니다.
 
 1. **AI로 1차 타이밍 생성** (80~90% 정확)
 2. **0.5x 느린 속도**로 재생 → 미세한 어긋남 감지
-3. **전체 어긋남** → 오프셋 스핀박스 (±10ms 단위)
-4. **특정 라인 어긋남** → 미리보기에서 타임스탬프 직접 수정
+3. **전체 어긋남** → 오프셋 스핀박스 (±10ms 단위) 또는 "노래 시작 자동 맞춤" 버튼
+4. **특정 라인 어긋남** → 미리보기에서 타임스탬프 직접 수정 또는 선택 줄 오프셋 스핀(±10ms)
    - 라인 시작 시간 변경 시 단어 태그 자동 이동
 5. **단어 타이밍 수정** → Enhanced LRC의 `<mm:ss.cc>` 수정
 6. **1.0x로 최종 확인**
@@ -343,6 +343,7 @@ karaoke-timing-generator/
 │   ├── settings_section.py   # 서버/설정 섹션 위젯
 │   ├── lyrics_section.py     # 가사/LRC 편집 섹션 위젯
 │   ├── help_dialog.py        # 도움말 다이얼로그
+│   ├── karaoke_label.py      # 노래방 자막 라벨 (단어 타이밍 그라데이션 채우기 위젯)
 │   ├── lrc_highlighter.py   # LRC 구문 강조기
 │   └── system_monitor_panel.py  # 시스템 모니터 패널
 ├── tests/
@@ -352,8 +353,12 @@ karaoke-timing-generator/
 ├── fonts/
 │   └── Inter-Regular.ttf     # Inter 폰트
 ├── run_karaoke.bat         # GUI 실행
+├── run_karaoke_hidden.vbs  # GUI 콘솔 창 없이 실행 (pythonw)
 ├── run_server.bat          # 서버 실행
 ├── settings.json           # 사용자 설정 (자동 생성, 커밋되지 않음)
+├── requirements_freeze.txt # 설치 환경 고정 의존성 목록 (버전 스냅샷)
+├── docs/                   # 부가 문서
+│   └── code_review_report.md  # 코드 리뷰 리포트
 ├── THIRD_PARTY_LICENSES.md # 서드파티 구성요소 라이선스 고지 (배포 시 함께 제공)
 ├── .gitignore              # Git 무시 파일
 └── README.md               # 이 파일
@@ -363,7 +368,7 @@ karaoke-timing-generator/
 
 ## 의존성
 
-아래는 소스 코드(`karaoke_gui.py`, `audio_editor.py`, `audio_denoise.py`, `stt_server.py`)가 사용하는 주요 패키지와 외부 도구입니다.
+아래는 소스 코드(`karaoke_gui.py`, `audio_editor/` 패키지, `audio_denoise.py`, `stt_server.py`)가 사용하는 주요 패키지와 외부 도구입니다.
 
 | 용도 | 패키지 | 라이선스 | 상업적 사용 | 주요 유의사항 |
 |---|---|---|---|---|
@@ -382,7 +387,7 @@ karaoke-timing-generator/
 | HTTP 클라이언트 | Requests | Apache License 2.0 | 가능 | 특허 관련 조항과 저작권 표시 유지. |
 | Python 표준 라이브러리 | os, sys, sqlite3, json, re, subprocess, time, difflib, shutil, glob, tempfile, ctypes, typing 등 | Python Software Foundation License | 가능 | 파이썬 자체를 상업 프로그램에 포함해 사용 가능. |
 
-> 참고: `pydub`는 의존성 목록에서 빠졌습니다. 현재 코드에서 `import pydub`는 사용되지 않습니다.
+> 참고: `pydub`는 설치 환경 스냅샷(`requirements_freeze.txt`)에는 남아 있지만, 현재 코드에서 `import pydub`는 사용되지 않습니다.
 >
 > Yue2 Studio는 제3자 애플리케이션이며, 이 프로그램에 포함되거나 배포되지 않습니다. 이 프로그램은 Yue2 Studio의 곡 목록을 읽고, 사용자가 "적용"을 누르면 가사/타이밍을 저장합니다(Studio 실행 중에는 공식 MCP 도구, 꺼져 있으면 DB·파일 직접 갱신).
 >
@@ -412,7 +417,7 @@ ffmpeg -L
 
 ## 라이선스
 
-이 프로젝트 소스 코드(`karaoke_gui.py`, `audio_editor.py`, `stt_server.py`, `README.md` 등)는 **MIT License** 하에 배포됩니다.
+이 프로젝트 소스 코드(`karaoke_gui.py`, `audio_editor/` 패키지, `stt_server.py`, `README.md` 등)는 **MIT License** 하에 배포됩니다.
 
 단, 위 표에 명시된 각 외부 패키지는 해당 패키지 자체의 라이선스를 따릅니다. 프로그램을 수정·재배포할 때는 각 패키지 라이선스를 준수해야 합니다.
 
