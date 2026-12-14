@@ -21,5 +21,8 @@ Thumbs.db
 # Local settings (user-specific)
 settings.json
 
+# 로컬 전용 문서 폴더 (커밋·푸시 금지 — 사용자 지정 2026-12-14)
+docs/
+
 # Model cache (Hugging Face / Qwen / Whisper, 수 GB 단위)
 models/
