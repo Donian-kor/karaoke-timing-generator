@@ -16,6 +16,22 @@ from types import SimpleNamespace
 
 from starlette.concurrency import run_in_threadpool
 
+# PyAV 호환 패치: faster-whisper의 decode_audio가 av.open(..., metadata_errors="ignore")를
+# 호출하지만 PyAV 19.x의 open() 시그니처에 해당 인자가 없어 TypeError로 전사가 전부 실패한다.
+# 미지원 키워드를 제거하고 통과시킨다.
+try:
+    import av as _av_module
+
+    _orig_av_open = _av_module.open
+
+    def _av_open_compat(file, mode=None, **kwargs):
+        kwargs.pop("metadata_errors", None)
+        return _orig_av_open(file, mode=mode, **kwargs)
+
+    _av_module.open = _av_open_compat
+except ImportError:
+    pass
+
 app = FastAPI(title="Local STT Server (stable-ts / Qwen3-ASR)")
 MAX_UPLOAD_BYTES = 2 * 1024**3
 MAX_REQUEST_BODY_BYTES = MAX_UPLOAD_BYTES + 16 * 1024**2
@@ -650,6 +666,11 @@ async def transcribe_audio(
     except HTTPException:
         raise
     except Exception as e:
+        # 서버 로그에 트레이스백을 남겨 원인을 추적 가능하게 한다 (클라이언트 계약은 유지).
+        import traceback
+
+        traceback.print_exc()
+        print(f"[ERROR] 전사/정렬 실패: {e}", flush=True)
         return {"error": str(e)}
     finally:
         if tmp_path:

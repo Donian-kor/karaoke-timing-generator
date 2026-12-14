@@ -64,6 +64,9 @@ OUTPUT_FORMATS = {
 DEFAULT_FORMAT = ".wav"
 MEMORY_SAFETY_MB = 300  # 사용 가능한 시스템 메모리가 이보다 적으면 안전하게 중단
 
+# 확장자별 FFmpeg 멀티플렉서(-f): 임시 트림 파일처럼 비표준 확장자를 쓸 때 필수.
+_FFMPEG_MUXERS = {".wav": "wav", ".flac": "flac", ".mp3": "mp3", ".ogg": "ogg", ".m4a": "ipod"}
+
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 # FFmpeg afftdn에서 사용할 수 있는 옵션 (구버전 FFmpeg 호환을 위해 실행 시 확인)
@@ -547,6 +550,15 @@ class DenoiseProcessor:
             self._progress(97, "출력 파일 검증 중...")
             self._verify_output(temp_path, info)
 
+            # 필터 체인(afftdn 등)이 만든 일정 지연을 측정해 원본과 샘플 단위로 맞춘다.
+            self._check_cancelled()
+            try:
+                self._compensate_delay(info, temp_path)
+            except DenoiseCancelled:
+                raise
+            except Exception as exc:
+                self._status(f"지연 보정을 건너뛰었습니다: {exc}")
+
             self._check_cancelled()
             try:
                 _replace_output(temp_path, options.output_path)
@@ -939,6 +951,84 @@ class DenoiseProcessor:
                 "출력 파일 무결성 검사에 실패했습니다.\n"
                 f"{detail[:800] if detail else '디코딩 오류'}"
             )
+
+    # ---------- 출력 지연 보정 ----------
+    def _compensate_delay(self, info: AudioInfo, temp_path: str) -> None:
+        """필터 체인이 입력 대비 만든 일정 지연을 교차상관으로 추정해 앞부분을 잘라낸다.
+
+        FFmpeg afftdn은 입력 대비 약 20~30ms(샘플레이트 의존)의 군지연을 낸다.
+        카라오케 타이밍 정합성을 위해 원본과 출력이 샘플 단위로 정렬되어야 하므로
+        앞 60초만으로 지연을 추정(지연은 파일 전체에서 일정)하고 atrim으로 보정한다.
+        추정이 불확실하거나 지연이 미미하면 원본 출력을 그대로 유지한다.
+        """
+        import numpy as np
+        import soundfile as sf
+
+        in_data, sr_in = sf.read(self.options.input_path, always_2d=True, dtype="float32")
+        out_data, sr_out = sf.read(temp_path, always_2d=True, dtype="float32")
+        if sr_in != sr_out or sr_in <= 0:
+            return
+        n = min(len(in_data), len(out_data))
+        est = min(n, sr_in * 60)
+        if est < sr_in // 4:
+            return
+
+        mono_in = in_data[:est].mean(axis=1).astype(np.float64)
+        mono_out = out_data[:est].mean(axis=1).astype(np.float64)
+        mono_in -= mono_in.mean()
+        mono_out -= mono_out.mean()
+        e_in = float(np.dot(mono_in, mono_in))
+        e_out = float(np.dot(mono_out, mono_out))
+        if e_in <= 0.0 or e_out <= 0.0:
+            return
+
+        max_lag = min(est - 1, int(sr_in * 3.0))
+        fft_n = 1 << max(1, (2 * est - 1)).bit_length()
+        rev = mono_out[::-1]
+        conv = np.fft.irfft(np.fft.rfft(mono_in, fft_n) * np.fft.rfft(rev, fft_n), fft_n)
+        # 선형 합성 C[m]=Σ_t in[t]·rev[m-t] → corr[k]=C[est-1-k]=Σ_t in[t]·out[t+k]
+        corr = conv[est - 1 - np.arange(max_lag + 1)]
+        norm = np.sqrt(e_in * e_out)
+        corr0 = float(corr[0]) / norm
+        best_lag = int(np.argmax(corr))
+        best_corr = float(corr[best_lag]) / norm
+        if best_lag < 1 or best_corr < 0.5 or best_corr <= corr0 + 0.05:
+            return  # 유의미한 지연 없음
+
+        trim_sec = best_lag / sr_in
+        self._status(f"출력 지연 보정 중 ({trim_sec * 1000:.0f}ms)...")
+        ext_temp = os.path.splitext(temp_path)[1].lower()
+        muxer = _FFMPEG_MUXERS.get(ext_temp)
+        if not muxer or ext_temp not in OUTPUT_FORMATS:
+            return  # 포맷 매핑이 없으면 보정을 생략하고 원본 출력을 유지한다.
+        trimmed_path = temp_path + ".trim"
+        args = [
+            find_ffmpeg(),
+            "-hide_banner",
+            "-nostdin",
+            "-y",
+            "-i",
+            temp_path,
+            "-af",
+            f"atrim=start={trim_sec:.9f}",
+            "-f",
+            muxer,
+            *OUTPUT_FORMATS[ext_temp][1],
+            "-map_metadata",
+            "0",
+            "-loglevel",
+            "error",
+            trimmed_path,
+        ]
+        try:
+            self._run_process(
+                args, duration=info.duration, label="지연 보정", start_pct=97, end_pct=99
+            )
+            if not os.path.isfile(trimmed_path) or os.path.getsize(trimmed_path) <= 0:
+                raise RuntimeError("지연 보정 파일을 만들지 못했습니다.")
+            os.replace(trimmed_path, temp_path)
+        finally:
+            _safe_remove(trimmed_path)
 
     def _check_cancelled(self) -> None:
         if self._cancel_event.is_set():
