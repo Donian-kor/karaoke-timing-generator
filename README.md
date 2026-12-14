@@ -1,7 +1,7 @@
 # karaoke-timing-generator
 
 로컬 STT 서버(Whisper / Qwen3-ASR)로 오디오에서 **노래방 타이밍(.lrc)**을 생성하고, Yue2 Studio 곡에 가사 타이밍을 적용하는 도구입니다.
-오디오 편집기(멀티트랙 파형, 잡음 제거, 믹싱)와 시스템 모니터(CPU/GPU/RAM 사용량)도 함께 포함되어 있습니다.
+오디오 편집기(멀티트랙 파형, 잡음 제거, 믹싱), 시스템 모니터(CPU/GPU/RAM 사용량), 그리고 타이밍 기반 **MV(MP4) 렌더링**도 함께 포함되어 있습니다.
 
 ---
 
@@ -76,6 +76,23 @@ Audacity 스타일 멀티트랙 편집기. 보컬(1번)과 반주(2번) 파형�
 >
 > 기본 엔진을 사용하려면 `ffmpeg.exe`와 `ffprobe.exe`가 PATH에 있거나 프로그램 폴더에 있어야 합니다.
 
+### 4. MV 내보내기 (사이드 탭 "MV 내보내기")
+타이밍이 완성된 곡을 **노래방 스타일 MP4**로 원클릭 렌더링합니다. Enhanced LRC의 단어 단위 타이밍(`<mm:ss.cc>`)이 그대로 반영됩니다.
+
+- **WYSIWYG 미리보기**: 내보낼 결과와 동일한 화면을 실시간 확인 (커버 배경 + 자막 오버레이)
+- **시네마틱 배경**: 커버 이미지를 블러+켄번즈(천천히 확대/이동) 처리하고, 커버에서 추출한 팔레트 그라디언트를 겹침
+- **비트 카메라**: 오디오 온셋 감지 → 베이스 온셋에서 스냅 줌, 에너지 빌드업에서 푸시인, 섹션 경계에서 위프 팬
+- **필름 효과**: 필름 그레인·비네트·팔레트 그라디언트 토글 (기본값: 그레인 ON / 비네트 ON / 그라디언트 ON / 레터박스 OFF)
+- **자막 드래그 배치**: 미리보기에서 자막을 마우스로 끌어 위치 지정 (5~95% 범위 클램프), 폰트 크기 24~72px (1920 기준, 단변 해상도에 비례 스케일)
+- **화면비 프리셋**: 16:9(기본) / 9:16(세로) / 1:1(정사각) / 4:5
+- **해상도 사다리**: 단변 360 / 480 / 720 / 1080 (기본 1080p)
+- **원클릭 내보내기**: 검증 → 옵션 조립 → 저장 경로 선택(이름 충돌 시 `_1`, `_2` 자동 접미사) → 백그라운드 렌더링(`rawvideo` 파이프 → ffmpeg 단일 패스 H.264/AAC) → 프레임 기반 진행률 바 → 완료 리포트 + "폴더 열기" 버튼
+- **취소 안전성**: 작업 취소 시 부분 파일 즉시 삭제, 잔여물 없음
+- **설정 영구 저장**: 화면비·해상도·폰트·효과 토글·커버 경로·자막 좌표를 `settings.json`에 저장/복원
+- **경고 표시**: LRC에서 긴 라인·타임스탬프 이상 감지 시 MV 탭에 경고 목록 표시
+
+> FFmpeg가 필요합니다 (PATH 또는 프로그램 폴더). 잡음 제거와 동일한 탐색 규칙을 사용합니다.
+
 ---
 
 ## 실행 방법
@@ -101,6 +118,7 @@ Audacity 스타일 멀티트랙 편집기. 보컬(1번)과 반주(2번) 파형�
 8. **타이밍 생성**: "타이밍 생성" 버튼 (생성 중에는 "취소"로 자동 전환)
 9. **편집**: 오른쪽 미리보기에서 타임스탬프/가사 직접 수정
 10. **Yue2 Studio에 적용**: 버튼 클릭 → Studio가 켜져 있으면 공식 가사편집 기능으로 즉시 반영 (재시작 불필요), 꺼져 있으면 DB + 파일 저장 (백업 자동 생성)
+11. **(선택) MV 내보내기**: 사이드 메뉴의 "MV 내보내기" 탭에서 MP4 렌더링 (아래 사용 순서 참고)
 
 ---
 
@@ -141,6 +159,21 @@ Audacity 스타일 멀티트랙 편집기. 보컬(1번)과 반주(2번) 파형�
 8. 완료 후 `▶ 결과 듣기`로 결과 확인
 
 > 원본 파일은 절대 덮어쓰지 않습니다. 출력 경로가 원본과 같으면 저장이 차단됩니다.
+
+---
+
+## MV 내보내기 사용 순서
+
+1. 메인 GUI에서 타이밍 생성 완료 (미리보기에 Enhanced LRC 확인)
+2. 사이드 메뉴에서 **"MV 내보내기"** 탭 클릭
+3. **(선택) 커버 이미지 선택**: `찾기`로 표지 이미지 지정 — 없으면 팔레트 그라디언트 없이 단순 배경으로 렌더링됨
+4. 화면비·해상도·폰트 크기·효과 토글 조정
+5. **미리보기에서 자막을 드래그**해 위치 지정, 스크럽 바로 시간 이동하며 자막 타이밍 확인
+6. **MP4 내보내기** 클릭 → 저장 경로 확인(기본값: 오디오 폴더의 `<곡이름>_MV.mp4`) → 진행률 바 확인
+7. 완료 후 **"폴더 열기"** 버튼으로 결과 파일 확인
+8. 필요하면 취소 버튼으로 중단 (부분 파일 자동 삭제)
+
+> 미리보기는 LRC/오디오 변경 시 자동으로 갱신됩니다(500ms 디바운스). 피처 분석 실패 시에도 비트 카메라 없이 미리보기와 내보내기는 동작합니다.
 
 ---
 
@@ -301,6 +334,7 @@ Studio는 `http://127.0.0.1:8791/mcp`로 로컬 MCP 서버를 띄웁니다.
 ```
 
 Yue2 Studio MCP 호출(모킹), DB 폴백 경로, 원본 가사 편집 시 Enhanced LRC 보존을 검증합니다.
+MV 내보내기 관련 테스트(`test_mv_export.py`, `test_lrc_text.py`)는 씬 분할·피처 추출·컴포지터·실제 ffmpeg 인코딩(ffprobe 검증)·취소 정리까지 검증하며, 헤드리스 실행을 위해 `QT_QPA_PLATFORM=offscreen`을 사용합니다.
 
 ---
 
@@ -331,6 +365,11 @@ karaoke-timing-generator/
 │   ├── __init__.py
 │   ├── transcribe_worker.py  # STT 전사 워커
 │   ├── lrc_parser.py         # LRC 파싱/빌딩 유틸리티
+│   ├── lrc_scene.py          # MV용 LRC 씬 분할(섹션 태그 우선 + 무음 간격 폴백)
+│   ├── audio_features.py     # 오디오 피처 추출(대역 에너지 + 온셋 감지)
+│   ├── mv_compositor.py      # MV 프레임 컴포지터 + 비트 카메라 상태 머신
+│   ├── video_export.py       # rawvideo 파이프 → ffmpeg 단일 패스 MP4 내보내기
+│   ├── export_worker.py      # 내보내기 백그라운드 QThread 워커
 │   ├── server_worker.py      # 서버 시작/상태 확인 워커
 │   ├── timing_offset.py      # 타이밍 오프셋 조정 유틸리티
 │   ├── ace_step_mcp.py       # Yue2 Studio 로컬 MCP 클라이언트 (공식 가사편집 도구 호출)
@@ -342,13 +381,18 @@ karaoke-timing-generator/
 │   ├── preview_section.py    # 재생 미리보기 섹션 위젯
 │   ├── settings_section.py   # 서버/설정 섹션 위젯
 │   ├── lyrics_section.py     # 가사/LRC 편집 섹션 위젯
+│   ├── export_section.py     # MV 내보내기 설정 섹션 위젯
+│   ├── mv_preview_widget.py  # WYSIWYG MV 미리보기(자막 드래그 + 스크럽 바)
+│   ├── denoise_dialog.py     # 잡음 제거 다이얼로그
 │   ├── help_dialog.py        # 도움말 다이얼로그
 │   ├── karaoke_label.py      # 노래방 자막 라벨 (단어 타이밍 그라데이션 채우기 위젯)
 │   ├── lrc_highlighter.py   # LRC 구문 강조기
 │   └── system_monitor_panel.py  # 시스템 모니터 패널
 ├── tests/
 │   ├── test_ace_step_mcp.py   # MCP 연동 / DB 폴백 단위 테스트
-│   └── test_lrc_parser.py     # 원본 가사 편집 시 LRC 보존 테스트
+│   ├── test_lrc_parser.py     # 원본 가사 편집 시 LRC 보존 테스트
+│   ├── test_lrc_text.py       # LRC 텍스트 유틸리티 테스트
+│   └── test_mv_export.py      # MV 내보내기 전체 파이프라인 테스트(실제 ffmpeg 인코딩 통합 포함)
 ├── models/                  # 모델 캐시 (자동 생성, Git 제외)
 ├── fonts/
 │   └── Inter-Regular.ttf     # Inter 폰트
@@ -357,7 +401,8 @@ karaoke-timing-generator/
 ├── run_server.bat          # 서버 실행
 ├── settings.json           # 사용자 설정 (자동 생성, 커밋되지 않음)
 ├── requirements_freeze.txt # 설치 환경 고정 의존성 목록 (버전 스냅샷)
-├── docs/                   # 부가 문서
+├── docs/                   # 부가 문서 (로컬 전용, Git 제외)
+│   ├── karaoke_video_export_spec.md  # MV 내보내기 기획서 v2
 │   └── code_review_report.md  # 코드 리뷰 리포트
 ├── THIRD_PARTY_LICENSES.md # 서드파티 구성요소 라이선스 고지 (배포 시 함께 제공)
 ├── .gitignore              # Git 무시 파일
@@ -379,6 +424,7 @@ karaoke-timing-generator/
 | 오디오 입출력 | soundfile | BSD-3-Clause License | 가능 | Python 바인딩은 BSD-3-Clause이며, 휠에 포함된 libsndfile은 LGPL v2.1입니다. |
 | 오디오 코덱 (하부) | libsndfile | GNU LGPL v2.1 | 가능 | soundfile 휠에 포함될 수 있습니다. 수정 시 LGPL 조건 적용. |
 | 잡음 제거 (파일) | FFmpeg (`afftdn`) | LGPL v2.1+ (LGPL 빌드) / GPL v3 (GPL 빌드) | 빌드에 따름 | **상업 배포에는 `--enable-gpl`·`--enable-nonfree`가 없는 LGPL 빌드를 사용해야 합니다.** 이 프로그램은 FFmpeg를 별도 프로세스로 호출하며 링크하지 않습니다. |
+| MV 렌더링 인코딩 | FFmpeg (`rawvideo` 파이프 → H.264/AAC) | LGPL v2.1+ (LGPL 빌드) / GPL v3 (GPL 빌드) | 빌드에 따름 | 잡음 제거와 동일한 FFmpeg 바이너리를 별도 프로세스로 사용합니다. 배포 시 LGPL 빌드 조건 동일. |
 | 잡음 제거 (음성, 선택) | DeepFilterNet | MIT / Apache 2.0 (듀얼) | 가능 | 선택 설치. 공식 저장소의 모델 가중치도 동일한 듀얼 라이선스로 안내됩니다. 외부 변환 모델은 별도 확인. |
 | STT 모델 | faster-whisper / stable-whisper | MIT License | 가능 | 다운로드하는 Whisper 모델 가중치는 OpenAI 등 별도 라이선스 적용 가능. 재배포 전 확인 필요. |
 | 타이밍/전사 모델 | Qwen3-ASR / Qwen3-ForcedAligner (`qwen_asr`) | 각 모델 가중치의 라이선스 확인 필요 | 확인 필요 | 기본 타이밍 엔진. 다운로드한 모델 가중치의 라이선스를 재배포 전 반드시 확인. |
