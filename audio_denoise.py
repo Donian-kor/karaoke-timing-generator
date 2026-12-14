@@ -548,7 +548,26 @@ class DenoiseProcessor:
             self._verify_output(temp_path, info)
 
             self._check_cancelled()
-            _replace_output(temp_path, options.output_path)
+            try:
+                _replace_output(temp_path, options.output_path)
+            except OSError as exc:
+                # 검증까지 끝난 완성본을 임시 파일 이름 그대로 지우면 사용자가
+                # 찾지 못한다. 같은 폴더에 보존 이름을 붙여 남긴다.
+                kept_path = os.path.join(output_dir, f"{base}.denoise-failed{ext}")
+                try:
+                    if os.path.exists(kept_path):
+                        os.replace(kept_path, f"{kept_path}.{os.getpid()}")
+                    os.replace(temp_path, kept_path)
+                    self._temp_path = None
+                    raise DenoiseError(
+                        f"결과 파일을 최종 위치로 옮기지 못했습니다: {exc}\n\n"
+                        f"완성된 파일은 여기에 보존했습니다:\n{kept_path}"
+                    ) from exc
+                except OSError as save_exc:
+                    raise DenoiseError(
+                        f"결과 파일 이동과 임시 파일 보존 모두 실패했습니다.\n"
+                        f"이동 오류: {exc}\n보존 오류: {save_exc}\n임시 파일: {temp_path}"
+                    ) from save_exc
             self._temp_path = None
             self._progress(100, "완료")
             return options.output_path

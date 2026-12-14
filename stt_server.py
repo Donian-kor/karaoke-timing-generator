@@ -222,15 +222,17 @@ def _qwen_split_item_spans(item_count, counts):
         return spans
 
     # 토크나이저 결과와 항목 수가 어긋나면 항목 수 기준 비율로 분배한다.
-    spans = []
+    bounds = [0]
     consumed = 0
-    previous = 0
     for count in counts:
         consumed += count
-        end = round(consumed / total * item_count)
-        spans.append((previous, end))
-        previous = end
-    return spans
+        bounds.append(min(item_count, round(consumed / total * item_count)))
+    # 반올림으로 인접 경계가 같아지거나 뒤집히면 해당 줄이 빈 리스트가 되어
+    # 가사 줄이 조용히 사라진다. 최소 1항목을 전진시켜 빈 구간을 막는다.
+    for i in range(1, len(bounds)):
+        if bounds[i] <= bounds[i - 1]:
+            bounds[i] = min(item_count, bounds[i - 1] + 1)
+    return [(bounds[i], bounds[i + 1]) for i in range(len(counts))]
 
 
 def _qwen_audio_events(wav, sample_rate=16000):

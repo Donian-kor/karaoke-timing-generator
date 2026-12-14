@@ -93,6 +93,8 @@ class MainWindow(QWidget):
         self._lyrics_syncing = False
         self._loading_song = False
         self._last_highlight_block = None
+        self._last_highlight_idx = -1
+        self._server_stop_suppress = False
         self._lrc_before_edit = ""
         # LRC 미리보기 되돌리기/다시 실행 히스토리
         self._preview_undo_stack = []
@@ -791,6 +793,8 @@ class MainWindow(QWidget):
                 self._pending_generate = False
                 QTimer.singleShot(0, self.generate)
         else:
+            suppressed = getattr(self, "_server_stop_suppress", False)
+            self._server_stop_suppress = False
             pending_generate = self._pending_generate
             self._pending_generate = False
             self.server_proc = None
@@ -798,7 +802,10 @@ class MainWindow(QWidget):
                 self._stop_gen_timer()
                 self.progress.setVisible(False)
                 self.lyrics_section.set_generating(False)
-            if msg:
+            if suppressed:
+                # 사용자가 직접 중지한 서버의 종료 알림 — 경고를 띄우지 않는다.
+                pass
+            elif msg:
                 self.status_label.setText(msg)
                 QMessageBox.warning(self, "서버", msg)
             elif pending_generate:
@@ -813,6 +820,8 @@ class MainWindow(QWidget):
             self.lyrics_section.set_generating(False)
         # 워커가 실행 중이면 종료
         if hasattr(self, "_start_worker") and self._start_worker is not None and self._start_worker.isRunning():
+            # 의도된 종료이므로 시작 실패 경고 다이얼로그를 띄우지 않는다.
+            self._server_stop_suppress = True
             try:
                 if self._start_worker.proc is not None and self._start_worker.proc.poll() is None:
                     self._start_worker.proc.terminate()
@@ -823,6 +832,12 @@ class MainWindow(QWidget):
                         self._start_worker.proc.kill()
                 except Exception:
                     pass
+            # 참조만 끊으면 워커 스레드가 프로세스 종료를 감지한 뒤 스푸리어스
+            # 경고를 띄울 수 있으므로 스레드 종료를 먼저 기다린다.
+            try:
+                self._start_worker.wait(5000)
+            except Exception:
+                pass
             self._start_worker = None
         # GUI가 관리하는 서버 종료
         if self.server_proc is not None and self.server_proc.poll() is None:
@@ -913,16 +928,15 @@ class MainWindow(QWidget):
         self.progress.setVisible(True)
         self.lyrics_section.set_generating(True)
         self.status_label.setText("타이밍 생성 중...")
-        self.preview.clear()
 
-        # 미리보기(LRC)의 가사를 우선 사용하고, 비어 있으면 lyrics_edit 사용
+        # 미리보기(LRC)의 가사를 우선 사용하고, 비어 있으면 lyrics_edit 사용.
+        # preview를 지운 뒤에 읽으면 항상 빈 문자열이 되므로 먼저 읽는다.
         lrc_text = self.preview.toPlainText().strip()
         if lrc_text:
             lyrics_for_gen = lrc_to_plain_text(lrc_text)
         else:
             lyrics_for_gen = self.lyrics_edit.toPlainText().strip()
-        if not lyrics_for_gen:
-            lyrics_for_gen = self.lyrics_edit.toPlainText().strip()
+        self.preview.clear()
         self.worker = TranscribeWorker(
             audio_path,
             self.lang_combo.currentData(),
@@ -1289,6 +1303,13 @@ class MainWindow(QWidget):
         """preview QTextEdit에서 해당 줄을 하이라이트하고 스크롤한다."""
         if line_index < 0:
             return
+        # 같은 줄에 매 재생 틱(~33Hz)마다 mergeCharFormat을 반복하면
+        # textChanged → 전체 LRC 재파싱이 연쇄 발생한다. 같은 줄이면 건너뛴다.
+        # (문서 교체로 블록이 무효화된 경우는 정상 진행으로 간주하고 다시 그린다)
+        if (line_index == self._last_highlight_idx
+                and self._last_highlight_block is not None
+                and self._last_highlight_block.isValid()):
+            return
         doc = self.preview.document()
         block = doc.firstBlock()
         for i in range(line_index):
@@ -1309,6 +1330,7 @@ class MainWindow(QWidget):
         fmt.setBackground(QColor(self._color_state.get("current", "#fbbf24")).lighter(180))
         cursor.mergeCharFormat(fmt)
         self._last_highlight_block = block
+        self._last_highlight_idx = line_index
         # 재생 중일 때만 커서 이동 및 자동 스크롤 (일시정지/정지 시 사용자 선택 유지)
         if self.audio_editor_panel.is_playing:
             self.preview.setTextCursor(cursor)
@@ -1322,6 +1344,7 @@ class MainWindow(QWidget):
             clear_fmt.setBackground(QColor(0, 0, 0, 0))
             cursor.mergeCharFormat(clear_fmt)
             self._last_highlight_block = None
+            self._last_highlight_idx = -1
 
     def _on_play_toggle(self):
         """재생/일시정지 토글."""
@@ -1483,6 +1506,12 @@ class MainWindow(QWidget):
         first_word_sec = get_first_word_timestamp(lrc_text)
         if first_word_sec is None:
             QMessageBox.warning(self, "경고", "LRC에 타임스탬프가 없습니다.")
+            return
+        if onset_sec is None:
+            QMessageBox.warning(
+                self, "경고",
+                "오디오에서 첫 발화 지점을 감지하지 못했습니다.\n오프셋을 수동으로 입력하세요."
+            )
             return
         # 오프셋 = 첫 발화 시간 - 첫 LRC 단어 시간 (발화가 빠르면 양수)
         offset_ms = int(round((onset_sec - first_word_sec) * 1000))
@@ -1734,6 +1763,37 @@ class MainWindow(QWidget):
 
     def closeEvent(self, event):
         self._save_settings()
+        # 타이밍 생성 워커(QThread)를 정리한다. 실행 중 스레드가 그대로 소멸하면
+        # 프로세스가 abort되므로 terminate 후 종료를 기다린다.
+        if self.worker is not None and self.worker.isRunning():
+            try:
+                self.worker.terminate()
+                self.worker.wait(timeout=5)
+            except Exception:
+                try:
+                    self.worker.kill()
+                except Exception:
+                    pass
+        self.worker = None
+        # 서버 시작 워커도 동일하게 정리한다. 의도된 종료이므로 경고는 띄우지 않는다.
+        self._server_stop_suppress = True
+        start_worker = getattr(self, "_start_worker", None)
+        if start_worker is not None and start_worker.isRunning():
+            try:
+                if start_worker.proc is not None and start_worker.proc.poll() is None:
+                    start_worker.proc.terminate()
+                    start_worker.proc.wait(timeout=5)
+            except Exception:
+                try:
+                    if start_worker.proc is not None:
+                        start_worker.proc.kill()
+                except Exception:
+                    pass
+            try:
+                start_worker.wait(5000)
+            except Exception:
+                pass
+        self._start_worker = None
         if getattr(self, "_system_monitor", None) is not None:
             self._system_monitor.stop()
             # nvidia-smi 조회가 진행 중일 수 있으므로 최대 조회 시간보다 길게 기다린다.

@@ -43,11 +43,18 @@ def shift_ts(text: str, ms: int) -> str:
     return text
 
 
-def detect_audio_onset(audio_path: str) -> float:
-    """오디오에서 첫 발화 시작 시간을 초 단위로 추정한다."""
+def detect_audio_onset(audio_path: str):
+    """오디오에서 첫 발화 시작 시간을 초 단위로 추정한다. 실패 시 None."""
     try:
-        data, sr = sf.read(audio_path, always_2d=False)
-        if data.ndim > 1:
+        with sf.SoundFile(audio_path) as f:
+            sr = f.samplerate
+            total_frames = len(f)
+            # 온셋은 곡 앞부분에만 있으므로 전체를 읽지 않는다 (대용량 파일 메모리 보호).
+            frames = min(total_frames, int(120 * sr))
+            data = f.read(frames=frames, always_2d=True, dtype="float32")
+        if data.size == 0:
+            return None
+        if data.shape[1] > 1:
             data = np.mean(data, axis=1)  # 모노 변환
         # 에너지 엔벨로프 (10ms 프레임 RMS)
         frame_size = int(sr * 0.01)
@@ -65,8 +72,9 @@ def detect_audio_onset(audio_path: str) -> float:
         onset_frame = onset_indices[0]
         return onset_frame * frame_size / sr
     except Exception as e:
+        # 0.0을 반환하면 "첫 발화가 0초"로 받아들여 오프셋이 조용히 오적용된다.
         print(f"자동 오프셋 감지 오류: {e}")
-        return 0.0
+        return None
 
 
 def get_first_word_timestamp(lrc_text: str):

@@ -1552,6 +1552,12 @@ class AudioEditorPanel(QWidget):
     def _on_mouse_moved_x(self, x):
         if not self._selecting:
             return
+        # X축은 가장 긴 트랙 기준으로 그려지므로, 짧은 트랙으로 드래그하면
+        # 그 트랙 길이로 클램프한다 (빈 구간 선택 → 편집 시 트랙 통째 소실 방지).
+        dur = self._track_duration(self._sel_track)
+        if dur > 0:
+            x = max(0.0, min(float(x), dur))
+            self._sel_start = max(0.0, min(float(self._sel_start), dur))
         # 드래그 중에도 커서가 마우스를 따라간다.
         for c in (self.cursor1, self.cursor2, self.cursor3):
             c.setPos(x)
@@ -1609,11 +1615,19 @@ class AudioEditorPanel(QWidget):
         if e <= s:
             QMessageBox.warning(self, "경고", "끝 시간이 시작 시간보다 커야 합니다.")
             return
-        self._push_history(which, data, sr)
         i0 = int(round(s * sr))
         i1 = int(round(e * sr))
         i0 = max(0, min(i0, len(data)))
         i1 = max(0, min(i1, len(data)))
+        if i1 <= i0:
+            # X축은 가장 긴 트랙 기준으로 그려지므로 선택이 이 트랙을 벗어날 수 있다.
+            QMessageBox.warning(
+                self, "경고",
+                f"선택 구간이 현재 트랙 길이({len(data) / sr:.2f}초)를 벗어나 빈 결과가 됩니다.\n"
+                "구간을 다시 지정하세요."
+            )
+            return
+        self._push_history(which, data, sr)
         new_data = data[i0:i1]
         self._set_track(which, new_data, sr, f"구간 {s:.3f}~{e:.3f}초만 남김")
 
