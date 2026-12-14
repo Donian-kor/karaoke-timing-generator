@@ -435,9 +435,9 @@ def set_waveforms_visible(p, visible):
     else:
         p.plot3.setVisible(False)
         p.header3.setVisible(False)
-    # 자막 레인도 파형과 함께 숨긴다.
+    # 자막 레인도 파형과 함께 숨긴다/복원한다.
     if hasattr(p, 'sub_lane'):
-        p.sub_lane.setVisible(visible and p.sub_lane.isVisible())
+        p.sub_lane.setVisible(visible)
     # 행 스트레치 조정
     p._grid.setRowStretch(0, 1 if visible else 0)
     p._grid.setRowStretch(1, 1 if (visible and p.track2 is not None) else 0)

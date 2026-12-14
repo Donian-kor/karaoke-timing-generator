@@ -249,6 +249,16 @@ class AudioEditorPanel(QWidget):
         if hint_h > 0:
             self.setMaximumHeight(hint_h)
         self.updateGeometry()
+        # 메인 화면 워크스페이스(상위)도 콘텐츠 크기만큼만 허용한다.
+        # 세로 여유는 아래 가사/LRC 섹션이 흡수해야 하므로 상한을 함께 갱신한다.
+        # (compact 호출 시점엔 패널이 메인 윈도우 직속일 수 있어 section 위젯만 허용)
+        parent = self.parentWidget()
+        if (parent is not None and parent.layout() is not None
+                and parent.property("section")):
+            parent_h = parent.layout().sizeHint().height()
+            if parent_h > 0:
+                parent.setMaximumHeight(parent_h)
+            parent.updateGeometry()
 
     def set_compact_mode(self, compact=True):
         self._compact_mode = compact

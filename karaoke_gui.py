@@ -272,7 +272,11 @@ class MainWindow(QWidget):
                 self.resize(*window_size)
             splitter_sizes = self._settings.get("splitter_sizes")
             if isinstance(splitter_sizes, list) and len(splitter_sizes) == self.vsplitter.count():
-                self.vsplitter.setSizes(splitter_sizes)
+                # 워크스페이스는 자연 높이를 넘지 않게 클램프 (여유는 가사 섹션으로)
+                sizes = list(splitter_sizes)
+                if sizes and isinstance(sizes[0], (int, float)) and sizes[0] > 0:
+                    sizes[0] = min(int(sizes[0]), self._workspace_natural_height())
+                self.vsplitter.setSizes(sizes)
             # MV 내보내기 설정 복원(FR-9) + 미리보기 초기 갱신 예약
             mv = self._settings.get("mv")
             if isinstance(mv, dict):
@@ -558,12 +562,14 @@ class MainWindow(QWidget):
         workspace_layout.addWidget(self.audio_editor_panel, 1)
 
         # ── 배치: 왼쪽 탭(Main / 오디오 파일 설정) ────────────
+        # 세로 여유분은 가사/LRC 섹션만 흡수한다. 워크스페이스(툴바/미리보기/파형)는
+        # 콘텐츠 자연 높이만큼만 차지하고, 창이 커져도 늘어나지 않는다.
         self.vsplitter = QSplitter(Qt.Vertical)
         self.vsplitter.addWidget(self.audio_workspace)
         self.vsplitter.addWidget(self.lyrics_section)
-        self.vsplitter.setSizes([504, 336])
-        self.vsplitter.setStretchFactor(0, 3)
-        self.vsplitter.setStretchFactor(1, 2)
+        self.vsplitter.setSizes([self._workspace_natural_height(), 336])
+        self.vsplitter.setStretchFactor(0, 0)
+        self.vsplitter.setStretchFactor(1, 1)
 
         # 탭 위젯 대신 왼쪽 사이드 메뉴 + 스택을 써서 한글 라벨이 가로로 보이게 한다.
         self.side_stack = QStackedWidget()
@@ -651,9 +657,16 @@ class MainWindow(QWidget):
         for i, btn in enumerate(self.side_buttons):
             btn.setChecked(i == index)
 
+    def _workspace_natural_height(self) -> int:
+        """워크스페이스(툴바+미리보기+파형 패널)의 콘텐츠 자연 높이."""
+        lay = self.audio_workspace.layout()
+        h = lay.sizeHint().height() if lay is not None else self.audio_workspace.sizeHint().height()
+        return max(1, int(h))
+
     def _on_waveform_visibility_changed(self, visible):
         self.audio_editor_panel.set_waveforms_visible(visible)
-        workspace_height, lyrics_height = (504, 336) if visible else (130, 710)
+        workspace_height = self._workspace_natural_height()
+        lyrics_height = 336 if visible else 710
         self.vsplitter.setSizes([workspace_height, lyrics_height])
 
     def _on_health_checked(self, ok, model, compute_type, transcription_engine="", timing_engine=""):
@@ -1174,7 +1187,7 @@ class MainWindow(QWidget):
         self.audio_editor_panel.set_lrc_text(self.preview.toPlainText().strip())
         self.chk_waveform_visible.setChecked(True)
         self._on_audio_path_changed(audio_path)
-        self.vsplitter.setSizes([504, 336])
+        self.vsplitter.setSizes([self._workspace_natural_height(), 336])
 
     def open_denoise(self):
         """파일 전체를 스트리밍으로 처리하는 잡음 제거 창을 연다."""
