@@ -14,6 +14,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import soundfile as sf
 
+from core.audio_features import (
+    BASS_HI_HZ,
+    BASS_LO_HZ,
+    ONSET_MIN_GAP_SEC,
+    compute_features,
+    spectral_band_rms,
+)
 from core.lrc_scene import (
     LONG_LINE_WARN_SEC,
     Line,
@@ -128,6 +135,69 @@ class LocateLineTest(unittest.TestCase):
         line = locate_line(scenes, 6.0)
         self.assertEqual(line.full_text, "안녕하세요")       # 5.0~8.5 구간
         self.assertEqual(locate_line(scenes, 99.0).full_text, "다시한번")  # 마지막 유지
+
+
+class ComputeFeaturesTest(unittest.TestCase):
+    """기획서 §6.9 항목 5: 온셋 감지·밴드 에너지 순서·무음 크래시 없음."""
+
+    SR = 24000
+
+    def _write_wav(self, tmpdir, mono: np.ndarray) -> str:
+        path = os.path.join(tmpdir, "feat_test.wav")
+        sf.write(path, mono.astype(np.float32), self.SR)
+        return path
+
+    def test_onsets_detected_at_burst_starts(self):
+        """1초 간격 저역 버스트 6개 → 온셋 6개, 각 버스트 시작 ±0.15초 이내."""
+        duration_s = 8.0
+        t = np.arange(int(self.SR * duration_s)) / self.SR
+        sig = np.full_like(t, 1e-4)  # 무음 바닥(미세 디더)
+        burst_starts = [0.5 + i * 1.0 for i in range(6)]
+        for bs in burst_starts:
+            m = (t >= bs) & (t < bs + 0.3)
+            sig[m] = 0.8 * np.sin(2 * np.pi * 100 * t[m])
+        with tempfile.TemporaryDirectory() as tmp:
+            feats = compute_features(self._write_wav(tmp, sig), fps=30)
+        self.assertGreaterEqual(len(feats.onsets), 6)
+        for bs in burst_starts:
+            self.assertTrue(
+                any(abs(o - bs) <= 0.15 for o in feats.onsets),
+                f"온셋 누락: 버스트 시작 {bs}초 근처에 감지 실패 ({feats.onsets})",
+            )
+        # 디글리칭: 연속 온셋 최소 간격 준수(NFR-9)
+        gaps = np.diff(feats.onsets)
+        if len(gaps):
+            self.assertGreaterEqual(float(np.min(gaps)), ONSET_MIN_GAP_SEC - 0.05)
+
+    def test_band_energy_order_low_over_high(self):
+        """순수 80Hz 사인파: 저역 밴드 RMS > 고역 밴드 RMS."""
+        frame = (0.8 * np.sin(2 * np.pi * 80 * np.arange(self.SR // 30) / self.SR)).astype(np.float32)
+        low = spectral_band_rms(frame, self.SR, BASS_LO_HZ, BASS_HI_HZ)
+        high = spectral_band_rms(frame, self.SR, 4000, 8000)
+        self.assertGreater(low, high)
+        self.assertGreater(low, 0.0)
+
+    def test_compute_features_arrays_aligned(self):
+        """bass/total 배열 길이 일치 + 프레임 그리드 크기 확인."""
+        duration_s = 3.0
+        t = np.arange(int(self.SR * duration_s)) / self.SR
+        sig = 0.5 * np.sin(2 * np.pi * 120 * t)
+        with tempfile.TemporaryDirectory() as tmp:
+            feats = compute_features(self._write_wav(tmp, sig), fps=30)
+        expected_frames = int(self.SR * duration_s) // max(1, round(self.SR / 30))
+        self.assertEqual(len(feats.bass_energy), expected_frames)
+        self.assertEqual(len(feats.total_energy), expected_frames)
+        self.assertTrue(np.all(feats.bass_energy >= 0))
+        self.assertTrue(np.any(feats.bass_energy > 0))
+
+    def test_silent_input_no_crash(self):
+        """전무음 입력 → 크래시 없음, 온셋 빈 목록, 에너지 모두 0."""
+        sig = np.zeros(int(self.SR * 4.0), dtype=np.float32)
+        with tempfile.TemporaryDirectory() as tmp:
+            feats = compute_features(self._write_wav(tmp, sig), fps=30)
+        self.assertEqual(feats.onsets, [])
+        self.assertTrue(np.all(feats.bass_energy == 0))
+        self.assertTrue(np.all(feats.total_energy == 0))
 
 
 if __name__ == "__main__":

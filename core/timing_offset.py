@@ -43,6 +43,21 @@ def shift_ts(text: str, ms: int) -> str:
     return text
 
 
+def energy_envelope(data: np.ndarray, sr: int, frame_sec: float = 0.01):
+    """모노 데이터의 프레임별 RMS 엔벨로프를 반환한다(기본 10ms 프레임).
+
+    MV 피처 추출(core.audio_features)과 온셋 감지가 같은 공식을 공유하도록
+    단일 소스로 통합한 헬퍼다. 프레임보다 짧은 입력이면 빈 배열을 반환한다.
+    """
+    frame_size = max(1, int(sr * frame_sec))
+    n_frames = len(data) // frame_size
+    if n_frames == 0:
+        return np.empty(0, dtype=np.float32)
+    return np.sqrt(
+        np.mean(data[:n_frames * frame_size].reshape(n_frames, frame_size) ** 2, axis=1)
+    )
+
+
 def detect_audio_onset(audio_path: str):
     """오디오에서 첫 발화 시작 시간을 초 단위로 추정한다. 실패 시 None."""
     try:
@@ -56,12 +71,9 @@ def detect_audio_onset(audio_path: str):
             return None
         if data.shape[1] > 1:
             data = np.mean(data, axis=1)  # 모노 변환
-        # 에너지 엔벨로프 (10ms 프레임 RMS)
-        frame_size = int(sr * 0.01)
-        n_frames = len(data) // frame_size
-        if n_frames == 0:
+        energy = energy_envelope(data, sr)
+        if len(energy) == 0:
             return 0.0
-        energy = np.sqrt(np.mean(data[:n_frames * frame_size].reshape(n_frames, frame_size) ** 2, axis=1))
         max_energy = np.max(energy)
         if max_energy <= 0:
             return 0.0
@@ -70,7 +82,7 @@ def detect_audio_onset(audio_path: str):
         if len(onset_indices) == 0:
             return 0.0
         onset_frame = onset_indices[0]
-        return onset_frame * frame_size / sr
+        return onset_frame * 0.01  # energy_envelope 기본 프레임 길이(10ms)와 동일
     except Exception as e:
         # 0.0을 반환하면 "첫 발화가 0초"로 받아들여 오프셋이 조용히 오적용된다.
         print(f"자동 오프셋 감지 오류: {e}")
