@@ -11,6 +11,21 @@ import re
 # 오디오 편집기 자막 레인(audio_editor/panel.py)과 같은 기준을 공유한다.
 FALLBACK_LAST_LINE_SEC = 10.0
 
+# ── 타임스탬프 공유 정규식 (이 모듈과 audio_editor/lrc_text.py가 함께 사용) ──
+# 관대한 형식 지원: [mm:ss.cc], [mm:ss:cc], [mm:ss] / <mm:ss.cc>, <mm:ss:cc>
+TS_FRAC_RE = r"(?:[.:](\d+))?"
+LINE_TAG_RE = re.compile(r"\s*\[(\d+):(\d+)" + TS_FRAC_RE + r"\](.*)")
+WORD_TAG_RE = re.compile(r"<(\d+):(\d+)" + TS_FRAC_RE + r">([^<]*)")
+WORD_TAG_DETECT_RE = re.compile(r"<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>")
+STAMP_PREFIX_RE = re.compile(r"^\s*\[(\d+):(\d+)" + TS_FRAC_RE + r"\]")
+
+
+def frac_from_digits(digits):
+    """1~3자리 분수 문자열을 초로 변환한다 ('66'→0.66, '966'→0.966, None/''→0.0)."""
+    if not digits:
+        return 0.0
+    return int(digits) / (1000.0 if len(digits) >= 3 else 100.0)
+
 
 def fmt_ts(seconds: float) -> str:
     """초 단위 시간을 LRC 타임스탬프 형식(MM:SS.cc)으로 변환한다."""
@@ -85,8 +100,8 @@ def sync_plain_lrc_text(lrc_text: str, new_lyrics) -> str:
 
     # 단어 태그가 있으면 사용자가 편집한 타이밍 결과이므로 보존한다.
     # '<' 문자 하나만 보면 가사에 리터럴 '<'(예: "a<b", "<3")가 있을 때 오탐하므로
-    # 실제 단어 태그 형식으로 확인한다.
-    if re.search(r"<\d{1,3}:\d{1,2}(?:\.\d{1,3})?>", lrc_text):
+    # 공유 정규식 WORD_TAG_DETECT_RE로 실제 단어 태그 형식을 확인한다.
+    if WORD_TAG_DETECT_RE.search(lrc_text):
         return lrc_text
 
     lyrics = [line.strip() for line in new_lyrics if line and line.strip()]
@@ -95,7 +110,7 @@ def sync_plain_lrc_text(lrc_text: str, new_lyrics) -> str:
 
     stamps = []
     for raw in lrc_text.splitlines():
-        m = re.match(r"^\s*\[(\d+):(\d+)\.(\d+)\]", raw)
+        m = STAMP_PREFIX_RE.match(raw)
         if m:
             stamps.append(m.group(0).strip())
 
@@ -109,16 +124,11 @@ def parse_lrc(text):
     """LRC 텍스트를 (start, display, lyric) 튜플 리스트로 파싱한다."""
     lines = []
     for raw in text.splitlines():
-        m = re.match(r"\s*\[(\d+):(\d+)\.(\d+)\](.*)", raw)
+        m = LINE_TAG_RE.match(raw)
         if not m:
             continue
         mm, ss, cc, lyric = m.groups()
-        # centiseconds (2 digits) or milliseconds (3 digits)
-        if len(cc) >= 3:
-            frac = int(cc) / 1000.0
-        else:
-            frac = int(cc) / 100.0
-        start = int(mm) * 60 + int(ss) + frac
+        start = int(mm) * 60 + int(ss) + frac_from_digits(cc)
         lyric = lyric.strip()
         # Enhanced LRC: strip <...> word tags for display of full line
         display = re.sub(r"<[^>]*>", "", lyric).strip()
@@ -135,15 +145,11 @@ def parse_lrc_words(text):
     # first pass: parse line starts
     entries = []
     for raw in raw_lines:
-        m = re.match(r"\s*\[(\d+):(\d+)\.(\d+)\](.*)", raw)
+        m = LINE_TAG_RE.match(raw)
         if not m:
             continue
         mm, ss, cc, lyric = m.groups()
-        if len(cc) >= 3:
-            frac = int(cc) / 1000.0
-        else:
-            frac = int(cc) / 100.0
-        start = int(mm) * 60 + int(ss) + frac
+        start = int(mm) * 60 + int(ss) + frac_from_digits(cc)
         entries.append((start, lyric.strip()))
     entries.sort(key=lambda x: x[0])
     # build word-level data
@@ -151,25 +157,17 @@ def parse_lrc_words(text):
     for i, (start, lyric) in enumerate(entries):
         next_start = entries[i + 1][0] if i + 1 < len(entries) else start + FALLBACK_LAST_LINE_SEC
         # find word tags <mm:ss.cc>word
-        word_matches = list(re.finditer(r"<(\d+):(\d+)\.(\d+)>([^<]*)", lyric))
+        word_matches = list(WORD_TAG_RE.finditer(lyric))
         words = []
         if word_matches:
             for j, wm in enumerate(word_matches):
                 mm, ss, cc, wtext = wm.groups()
-                if len(cc) >= 3:
-                    frac = int(cc) / 1000.0
-                else:
-                    frac = int(cc) / 100.0
-                wstart = int(mm) * 60 + int(ss) + frac
-                # end = next word start or line end
+                wstart = int(mm) * 60 + int(ss) + frac_from_digits(cc)
+                # end = 다음 단어 시작 시각 또는 줄 끝
                 if j + 1 < len(word_matches):
                     nm = word_matches[j + 1]
-                    ncc = nm.group(3)
-                    if len(ncc) >= 3:
-                        nfrac = int(ncc) / 1000.0
-                    else:
-                        nfrac = int(ncc) / 100.0
-                    wend = int(nm.group(1)) * 60 + int(nm.group(2)) + nfrac
+                    wend = (int(nm.group(1)) * 60 + int(nm.group(2))
+                            + frac_from_digits(nm.group(3)))
                 else:
                     wend = next_start
                 wtext = wtext.strip()
