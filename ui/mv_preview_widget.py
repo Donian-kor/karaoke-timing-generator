@@ -265,11 +265,16 @@ class MvPreviewWidget(QWidget):
         """드래그로 확정된 자막 좌표(%). export_section이 옵션 조립 시 사용한다."""
         return float(self._opts.sub_x), float(self._opts.sub_y)
 
-    def set_sub_position(self, x_pct: float, y_pct: float):
-        """저장된 좌표 복원용. 5~95 클램프 후 즉시 재렌더한다."""
+    def set_sub_position(self, x_pct: float, y_pct: float, rebuild: bool = True):
+        """저장된 좌표 복원용. 5~95 클램프 후 즉시 재렌더한다.
+
+        rebuild=False: 시작 시 설정 복원처럼 곧바로 _mv_apply_opts가
+        재렌더를 수행하는 경로에서 중복 렌더를 막는다(시작 속도 개선).
+        """
         self._opts.sub_x = max(SUB_MIN_PCT, min(SUB_MAX_PCT, float(x_pct)))
         self._opts.sub_y = max(SUB_MIN_PCT, min(SUB_MAX_PCT, float(y_pct)))
-        self._rebuild_renderer()
+        if rebuild:
+            self._rebuild_renderer()
 
     def set_render_context(self, scenes, features=None, cover_img=None,
                            duration_s=0.0, opts: CompositorOpts = None):

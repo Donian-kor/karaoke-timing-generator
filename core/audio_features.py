@@ -10,8 +10,8 @@ UI 의존성이 없으므로 단독 테스트가 가능하다.
 from dataclasses import dataclass
 
 import numpy as np
-import soundfile as sf
 
+# soundfile은 compute_features에서 지연 임포트한다(앱 시작 시간 절감).
 from core.timing_offset import energy_envelope
 
 # 저역 밴드: 베이스 스냅 줌 구동 (Hz)
@@ -66,6 +66,7 @@ def compute_features(audio_path: str, fps: int = 30) -> FeatureTrack:
       크로싱 엣지를 뽑고 400ms 디글리칭.
     - 무음 입력: 배열은 존재하되 모두 0, onsets 빈 목록(크래시 없음).
     """
+    import soundfile as sf   # 앱 시작 시간 절감을 위해 지연 임포트
     with sf.SoundFile(audio_path) as f:
         sr = f.samplerate
         frame_size = max(1, int(round(sr / fps)))

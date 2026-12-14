@@ -52,6 +52,25 @@ GRAIN_ALPHA = 0.04         # 그레인 알파(기획서 4%)
 GRAIN_TILE_SIZE = 256
 GRAIN_SEED = 42             # 결정론적 노이즈 시드
 
+# GRAIN_SEED가 고정이라 타일 바이트는 전 인스턴스에서 동일하다.
+# 매 렌더러 생성마다 65,536바이트를 파이썬 제너레이터로 만들던 비용을 제거한다
+# (시작 시 렌더러 재구성 N회와 결합해 수백 ms를 잡아먹었다, 2026-12-14 측정).
+_GRAIN_TILE_CACHE = {}
+
+
+def _get_grain_tile(size: int) -> QImage:
+    """크기별 그레인 타이일을 1회 생성해 공유한다(읽기 전용)."""
+    tile = _GRAIN_TILE_CACHE.get(size)
+    if tile is None:
+        rng = random.Random(GRAIN_SEED)
+        arr = np.frombuffer(bytes(rng.getrandbits(8)
+                                  for _ in range(size ** 2)),
+                            dtype=np.uint8).reshape(size, size)
+        img = QImage(arr.tobytes(), size, size, QImage.Format_Grayscale8)
+        tile = img.copy()  # 버퍼 수명 분리
+        _GRAIN_TILE_CACHE[size] = tile
+    return tile
+
 # ── 자막 기본색 (GUI 설정과 동기화 가능, opts로 오버라이드) ─────────
 DEFAULT_FILL_COLOR = "#fbbf24"    # 채워진 단어(하이라이트)
 DEFAULT_UNFILLED_COLOR = "#94a3b8"  # 미채움 단어
@@ -356,7 +375,7 @@ class MvRenderer:
         self._line_starts = [ln.start_s for ln in self._lines]
         self.palette = extract_palette(cover_img) if cover_img is not None else []
         self._cover_pix = self._build_cover_base(cover_img)
-        self._grain_tile = self._build_grain_tile()
+        self._grain_tile = _get_grain_tile(GRAIN_TILE_SIZE)
         self._vignette_pix = self._build_vignette()
 
     # ---------- 사전 계산 ----------
@@ -373,15 +392,6 @@ class MvRenderer:
         w = max(1, int(self.opts.width * COVER_MARGIN))
         h = max(1, int(self.opts.height * COVER_MARGIN))
         return cover_img.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-
-    def _build_grain_tile(self):
-        rng = random.Random(GRAIN_SEED)
-        arr = np.frombuffer(bytes(rng.getrandbits(8)
-                                  for _ in range(GRAIN_TILE_SIZE ** 2)),
-                            dtype=np.uint8).reshape(GRAIN_TILE_SIZE, GRAIN_TILE_SIZE)
-        img = QImage(arr.tobytes(), GRAIN_TILE_SIZE, GRAIN_TILE_SIZE,
-                     QImage.Format_Grayscale8)
-        return img.copy()  # 버퍼 수명 분리
 
     def _build_vignette(self):
         w, h = self.opts.width, self.opts.height

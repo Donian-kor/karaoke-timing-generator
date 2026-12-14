@@ -8,7 +8,8 @@ LRC 타임스탬프를 밀리초 단위로 이동하거나, 오디오 onset을 �
 import re
 
 import numpy as np
-import soundfile as sf
+
+# soundfile은 detect_audio_onset에서 지연 임포트한다(앱 시작 시간 절감).
 
 
 def shift_ts(text: str, ms: int) -> str:
@@ -61,6 +62,7 @@ def energy_envelope(data: np.ndarray, sr: int, frame_sec: float = 0.01):
 def detect_audio_onset(audio_path: str):
     """오디오에서 첫 발화 시작 시간을 초 단위로 추정한다. 실패 시 None."""
     try:
+        import soundfile as sf   # 앱 시작 시간 절감을 위해 지연 임포트
         with sf.SoundFile(audio_path) as f:
             sr = f.samplerate
             total_frames = len(f)

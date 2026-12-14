@@ -11,7 +11,6 @@ import re
 import ctypes
 import glob
 import numpy as np
-import soundfile as sf
 
 from ui.design_tokens import DESIGN_TOKENS, _build_design_qss, _apply_design_system
 from core.transcribe_worker import SERVER_URL, TranscribeWorker
@@ -35,10 +34,8 @@ from core.mv_compositor import (
 )
 from core.video_export import ExportOptions, sanitize_title
 from core.export_worker import ExportWorker
-from ui.preview_section import PreviewSection
-from ui.settings_section import SettingsSection
-from ui.lyrics_section import LyricsSection
-from ui.export_section import ExportSection
+# 무거운 UI 섹션 모듈(preview/settings/lyrics/export)은 각 _build_*_deferred에서
+# 지연 임포트한다 — 셸-퍼스트 시작 경로를 단축하기 위함(시작 속도 개선 4차).
 from ui.mv_effect_dialog import MvEffectDialog
 from ui.lrc_highlighter import LrcHighlighter
 from ui.help_dialog import HelpDialog
@@ -69,7 +66,8 @@ def _quiet_ffmpeg_noise():
 
 _quiet_ffmpeg_noise()
 
-import requests
+# requests/soundfile/AudioEditorPanel(pyqtgraph 체인)은 사용 시점에 지연 임포트한다:
+# 앱 시작 크리티컬 패스에서 약 580ms를 차지했기 때문(2026-12-14 측정).
 from PySide6.QtCore import QThread, Signal, Qt, QTimer, QEvent, QRegularExpression
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
@@ -78,7 +76,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
 )
 from PySide6.QtGui import QColor, QImage, QSyntaxHighlighter, QTextCharFormat, QTextCursor, QFont, QWheelEvent, QShortcut, QKeySequence
-from audio_editor import AudioEditorPanel
+# AudioEditorPanel(pyqtgraph ~230ms 임포트 체인)은 _build_workspace_deferred에서 지연 임포트한다.
 
 YUE_DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", ""), "YuE2 Studio", "data")
 YUE_MEDIA_DIR = os.path.join(YUE_DATA_DIR, "media")
@@ -112,6 +110,7 @@ class MainWindow(QWidget):
         self._last_highlight_block = None
         self._last_highlight_idx = -1
         self._server_stop_suppress = False
+        self._restoring_mv = False   # MV 설정 복원 중 신호 연쇄 emit 가드
         self._lrc_before_edit = ""
         # LRC 미리보기 되돌리기/다시 실행 히스토리
         self._preview_undo_stack = []
@@ -130,7 +129,8 @@ class MainWindow(QWidget):
         self._build_ui()
         # 전역 단축키: Ctrl+Space로 재생/일시정지 (텍스트 입력 중에도 동작)
         QShortcut(QKeySequence("Ctrl+Space"), self, self._on_play_toggle)
-        self._load_ace_songs()
+        # _load_ace_songs는 song_combo(가사 섹션 위젯)를 채우므로
+        # _build_lyrics_section_deferred에서 호출한다.
         self._apply_settings_to_ui()
 
     def _load_settings(self):
@@ -259,6 +259,45 @@ class MainWindow(QWidget):
 
     def _apply_settings_to_ui(self):
         try:
+            # 가사/LRC 입력창 복원은 가사 섹션과 함께 지연 조립한다
+            # (_build_lyrics_section_deferred의 lyrics_text 복원 참조).
+            window_size = self._settings.get("window_size")
+            if isinstance(window_size, list) and len(window_size) == 2:
+                self.resize(*window_size)
+        except Exception:
+            pass
+
+    def _apply_mv_settings_deferred(self):
+        """MV 내보내기 설정 복원(FR-9) + 초기 미리보기 갱신.
+
+        export_section·audio_edit·preview가 모두 지연 조립된 뒤(_deferred_ui_setup
+        말미)에 호출된다. 복원 중 콤보·슬라이더·체크박스 신호가 연쇄 emit되어
+        렌더러가 매번 재구성되던 것을 차단하기 위해 _restoring_mv 가드로 묶고
+        갱신을 1회로 통합한다(시작 시 _rebuild_renderer 최대 9회 → 1회).
+        """
+        mv = self._settings.get("mv")
+        if isinstance(mv, dict):
+            self._restoring_mv = True
+            try:
+                self.export_section.load_settings(mv)
+                # 효과 편집 설정 복원(키 없으면 기본값 유지)
+                self._mv_effects = EffectSettings.from_dict(mv.get("effects"))
+                sub_x, sub_y = mv.get("sub_x"), mv.get("sub_y")
+                if isinstance(sub_x, (int, float)) and isinstance(sub_y, (int, float)):
+                    self.export_section.mv_preview.set_sub_position(
+                        float(sub_x), float(sub_y), rebuild=False)
+            finally:
+                self._restoring_mv = False
+        # 초기 미리보기 갱신 — 지연 조립 위젯이 모두 준비된 시점이라 안전하다.
+        self._mv_initial_apply()
+
+    def _apply_settings_section(self):
+        """저장된 설정의 SettingsSection 위젯 부분 복원(_deferred_ui_setup에서 호출).
+
+        셸-퍼스트 분리로 인해 설정 섹션이 첫 페인트 후 만들어지므로, 엔진/모델/
+        언어/오디오 경로/스플리터 복원도 그 시점으로 이동한다(기존 순서 유지).
+        """
+        try:
             if "transcription_engine" in self._settings:
                 self.engine_combo.setCurrentText(self._settings["transcription_engine"])
             if "timing_engine" in self._settings:
@@ -282,13 +321,6 @@ class MainWindow(QWidget):
             audio_path = self._settings.get("audio_path")
             if isinstance(audio_path, str) and audio_path.strip():
                 self.audio_edit.setText(audio_path.strip())
-            # 가사/LRC 입력창 복원
-            lyrics_text = self._settings.get("lyrics_text")
-            if isinstance(lyrics_text, str) and lyrics_text.strip():
-                self._preview_set_text(lyrics_text)
-            window_size = self._settings.get("window_size")
-            if isinstance(window_size, list) and len(window_size) == 2:
-                self.resize(*window_size)
             splitter_sizes = self._settings.get("splitter_sizes")
             if isinstance(splitter_sizes, list) and len(splitter_sizes) == self.vsplitter.count():
                 # 워크스페이스는 자연 높이를 넘지 않게 클램프 (여유는 가사 섹션으로)
@@ -296,18 +328,6 @@ class MainWindow(QWidget):
                 if sizes and isinstance(sizes[0], (int, float)) and sizes[0] > 0:
                     sizes[0] = min(int(sizes[0]), self._workspace_natural_height())
                 self.vsplitter.setSizes(sizes)
-            # MV 내보내기 설정 복원(FR-9) + 미리보기 초기 갱신 예약
-            mv = self._settings.get("mv")
-            if isinstance(mv, dict):
-                self.export_section.load_settings(mv)
-                # 효과 편집 설정 복원(키 없으면 기본값 유지)
-                self._mv_effects = EffectSettings.from_dict(mv.get("effects"))
-                sub_x, sub_y = mv.get("sub_x"), mv.get("sub_y")
-                if isinstance(sub_x, (int, float)) and isinstance(sub_y, (int, float)):
-                    self.export_section.mv_preview.set_sub_position(
-                        float(sub_x), float(sub_y))
-                self._mv_apply_opts()
-                self._mv_schedule_refresh()
         except Exception:
             pass
 
@@ -378,238 +398,126 @@ class MainWindow(QWidget):
         act_help = help_menu.addAction("사용 방법")
         act_help.setShortcut("F1")
         act_help.triggered.connect(self._show_help)
-        menubar.setStyleSheet(
-            "QMenuBar { background: #F8FAFC; border-bottom: 1px solid #E2E8F0; padding: 2px; }"
-            "QMenuBar::item { padding: 4px 12px; border-radius: 4px; }"
-            "QMenuBar::item:selected { background: #E2E8F0; }"
-        )
+        # 메뉴바 스타일은 앱 전역 QSS(_build_design_qss)에서 적용한다.
+        # 위젯 단위 setStyleSheet는 시작 시 트리 전체 재폴리시로 400ms+를 잡아먹었다(2026-12-14 측정).
         main_layout.addWidget(menubar)
 
         main_layout.setContentsMargins(4, 4, 4, 4)
         main_layout.setSpacing(4)
 
-        # 설정 섹션 (SettingsSection 위젯) — 왼쪽 '오디오 파일 설정' 탭에 배치
-        self.settings_section = SettingsSection()
-        # 하위 호환: 기존 코드에서 self.xxx 로 접근 가능하도록 노출
-        self.server_status = self.settings_section.server_status
-        self.btn_server_toggle = self.settings_section.btn_server_toggle
-        self.btn_health = self.settings_section.btn_health
-        self.audio_edit = self.settings_section.audio_edit
-        self.lang_combo = self.settings_section.lang_combo
-        self.model_combo = self.settings_section.model_combo
-        self.compute_combo = self.settings_section.compute_combo
-        self.engine_combo = self.settings_section.engine_combo
-        self.timing_combo = self.settings_section.timing_combo
+        # 설정 섹션(SettingsSection)과 오디오 편집기 패널은 첫 페인트 후로 미룬다:
+        # SettingsSection 단일이 시작 비용의 60-80%(콜드 ~0.7-1.2s, 첫 QLineEdit
+        # 네이티브 초기화 포함)를 흡수해 창 표시를 블로킹했기 때문(2026-12-14 측정).
+        # 조립은 _deferred_ui_setup에서 수행한다.
 
-        # SettingsSection 시그널 연결
-        self.settings_section.server_toggle_clicked.connect(self._on_server_toggle)
-        self.settings_section.health_check_clicked.connect(self.check_health)
-        self.settings_section.audio_browse_clicked.connect(self.browse_audio)
-        self.settings_section.settings_changed.connect(self._save_settings)
-        self.lang_combo.currentTextChanged.connect(lambda _: self._save_settings())
-        self.model_combo.currentTextChanged.connect(lambda _: self._save_settings())
-        self.compute_combo.currentTextChanged.connect(lambda _: self._save_settings())
-        self.model_combo.currentTextChanged.connect(lambda _: self._update_compute_combo())
-        self.engine_combo.currentTextChanged.connect(lambda _: self._update_model_combo())
-        self.engine_combo.currentTextChanged.connect(lambda _: self._save_settings())
-        self.timing_combo.currentTextChanged.connect(lambda _: self._update_model_combo())
-        self.timing_combo.currentTextChanged.connect(lambda _: self._save_settings())
+        # 가사/LRC 섹션(LyricsSection, 콜드 ~900-1007ms), PreviewSection(~895ms),
+        # ExportSection, AudioEditorPanel(pyqtgraph 임포트 ~0.4s 포함)과 워크스페이스
+        # 껍데기·사이드 메뉴·스플리터는 모두 첫 페인트 후 _deferred_ui_setup에서
+        # 조립한다(시작 속도 개선 3~4차 셸-퍼스트). _build_ui에는 메뉴바와 상태
+        # 라벨만 남는다 — vsplitter.addWidget가 트리 전체의 첫 스타일/레이아웃 폴리를
+        # 강제해 ~900ms를 흡수했기 때문(2026-12-14 줄 단위 트레이스 측정).
+        self._body_layout = QHBoxLayout()
+        self._body_layout.setContentsMargins(0, 0, 0, 0)
+        self._body_layout.setSpacing(0)
+        main_layout.addLayout(self._body_layout, 1)
 
-        # 가사 / LRC 섹션 (LyricsSection 위젯)
-        self.lyrics_section = LyricsSection()
-        self.progress = self.lyrics_section.progress
-        self.elapsed_label = self.lyrics_section.elapsed_label
-        self.apply_result_label = self.lyrics_section.apply_result_label
-        self.song_combo = self.lyrics_section.song_combo
-        self.lyrics_section.song_selected.connect(self._on_song_selected)
-        self.lyrics_section.song_refresh_clicked.connect(self._load_ace_songs)
-        # 하위 호환: 기존 코드에서 self.xxx 로 접근 가능하도록 노출
-        self.lyrics_edit = self.lyrics_section.lyrics_edit
-        self.preview = self.lyrics_section.preview
-        self.preview.textChanged.connect(self._refresh_preview_parsed)
-        self.lyrics_edit = self.lyrics_section.lyrics_edit
-        self.lyrics_edit.textChanged.connect(self._sync_lrc_from_lyrics)
-        # LRC 미리보기 되돌리기/다시 실행 단축키
-        QShortcut(QKeySequence.Undo, self.preview).activated.connect(self.undo_preview)
-        QShortcut(QKeySequence.Redo, self.preview).activated.connect(self.redo_preview)
-        self.preview.viewport().installEventFilter(self)
-        self.preview.installEventFilter(self)
-        self.btn_apply = self.lyrics_section.btn_apply
-        self.btn_compare = self.lyrics_section.btn_compare
-        self.btn_revert = self.lyrics_section.btn_revert
-        self.btn_auto_offset = self.lyrics_section.btn_auto_offset
-        self.line_offset_spin = self.lyrics_section.line_offset_spin
-        self.btn_line_offset = self.lyrics_section.btn_line_offset
-        self.offset_spin = self.lyrics_section.offset_spin
-        self.btn_offset = self.lyrics_section.btn_offset
-        self._highlighter = LrcHighlighter(self.lyrics_section.preview.document())
-        self.btn_gen = self.lyrics_section.btn_gen
-        self.btn_denoise = self.lyrics_section.btn_denoise
+        # _update_compute_combo는 설정 섹션 위젯이 필요한 만큼 _deferred_ui_setup에서 호출한다.
+        self.status_label = QLabel("")
+        main_layout.addWidget(self.status_label)
 
-        # LyricsSection 시그널 연결
-        self.lyrics_section.apply_clicked.connect(self.apply_to_ace)
-        self.lyrics_section.compare_clicked.connect(self.compare_lrc)
-        self.lyrics_section.revert_clicked.connect(self.revert_lrc)
-        self.lyrics_section.undo_clicked.connect(self.undo_preview)
-        self.lyrics_section.redo_clicked.connect(self.redo_preview)
-        self.lyrics_section.auto_offset_clicked.connect(self.apply_auto_offset)
-        self.lyrics_section.line_offset_clicked.connect(self.apply_line_offset)
-        self.lyrics_section.offset_clicked.connect(self.apply_offset)
-        self.lyrics_section.gen_clicked.connect(self.on_gen_toggle)
-        self.lyrics_section.denoise_clicked.connect(self.open_denoise)
+        # 서버 상태 확인은 백그라운드에서 수행해 UI 블로킹/시작 지연을 막습니다.
+        self._health_worker = HealthCheckWorker()
+        self._health_worker.finished.connect(self._on_health_checked)
+        self._health_worker.start()
 
+        # 무거운 섹션 조립 + 초기 레이아웃 보정을 첫 페인트 이후로 미룬다(셸-퍼스트).
+        # nvidia-smi 서브프로세스(~1.8s)와 DLL 로딩이 생성 경로와 경합하지 않도록 한다.
+        QTimer.singleShot(0, self._deferred_ui_setup)
+        QTimer.singleShot(1500, self._start_system_monitor)
 
-        # ── 재생 미리보기 섹션 (PreviewSection 위젯) ─────────────────────
-        self.preview_section = PreviewSection()
-        self.preview_section.set_compact_mode()
-        # 자막 미리보기 라벨 스타일 초기 적용(MV 내보내기 미리보기와 통일)
-        self._apply_lyric_label_style()
-        # 색상 콤보박스 항목에 실제 색상 스와치/글자색 적용
-        self.preview_section.update_color_combo_colors(
-            self._color_state["past"], self._color_state["future"])
-        # 하위 호환: 기존 코드에서 self.xxx 로 접근 가능하도록 노출
-        self.preview_lyric_label = self.preview_section.preview_lyric_label
-        self.preview_time_label = self.preview_section.preview_time_label
-        self.preview_slider = self.preview_section.preview_slider
-        self.btn_play_toggle = self.preview_section.btn_play_toggle
-        self.btn_stop = self.preview_section.btn_stop
-        self.speed_combo = self.preview_section.speed_combo
-        self.color_combo = self.preview_section.color_combo
+    def _deferred_ui_setup(self):
+        """첫 페인트 후: 셸 조립 → 무거운 섹션 조립 → 설정 복원 → 레이아웃 보정.
 
-        # PreviewSection 시그널 연결
-        self.preview_section.play_toggled.connect(self._on_play_toggle)
-        self.preview_section.stop_clicked.connect(self._stop_integrated_playback)
-        self.preview_section.slider_moved.connect(self._on_slider_moved)
-        self.preview_slider.sliderPressed.connect(self._on_slider_pressed)
-        self.preview_slider.sliderReleased.connect(self._on_slider_released)
-        self.preview_section.speed_changed.connect(self._on_speed_changed)
-        self.preview_section.color_changed.connect(self._on_color_changed)
-
-        self.audio_editor_panel = AudioEditorPanel(self)
-        self.audio_editor_panel.set_compact_mode()
-        self.action_link_tracks.setChecked(
-            self.audio_editor_panel.chk_link_selection.isChecked()
-        )
-        self.action_link_tracks.toggled.connect(
-            self.audio_editor_panel.chk_link_selection.setChecked
-        )
-        self.audio_editor_panel.chk_link_selection.toggled.connect(
-            self.action_link_tracks.setChecked
-        )
-        self.audio_editor_panel.position_changed.connect(self._on_integrated_position_changed)
-        self.audio_editor_panel.lrc_updated.connect(self._apply_lrc_from_editor)
-        self.audio_editor_panel.track_loaded.connect(self._on_audio_track_loaded)
-        self.audio_editor_panel.track_load_failed.connect(self._on_audio_track_load_failed)
-        self.audio_editor_panel.subtitle_clicked.connect(self._on_subtitle_clicked)
-        self.audio_editor_panel.playback_state_changed.connect(lambda _: self._update_play_btn())
-        self.audio_edit.textChanged.connect(self._on_audio_path_changed)
-
-        # ── MV 내보내기 섹션 (ExportSection 위젯) — 사이드 탭 3번 ─────
-        self.export_section = ExportSection()
-        self.export_section.export_clicked.connect(self.on_export_clicked)
-        self.export_section.cancel_clicked.connect(self._on_export_cancel)
-        self.export_section.cover_browse_clicked.connect(self._browse_cover_image)
-        self.export_section.clear_cover_clicked.connect(self._clear_cover_image)
-        self.export_section.settings_changed.connect(self._mv_settings_changed)
-        # 재생 엔진과 미리보기 동기화(스크럽↔재생 위치 양방향)
+        셸-퍼스트 전략(2026-12-14 시작 속도 개선 3~4차): MainWindow()는 메뉴바와
+        상태 라벨만 만들고 즉시 반환되어 창이 먼저 그려진다. 이후 첫 이벤트 루프에서
+        본문 셸(스플리터·사이드메뉴), 가사 섹션(~900ms 콜드), 워크스페이스 패널
+        (pyqtgraph ~0.4s 포함), 설정 섹션(~0.7-1.2s 콜드), MV 내보내기 섹션을
+        채우고 설정을 복원한다. 각 청크는 예외가 격리되어 한 단계 실패가
+        나머지를 죽이지 않는다.
+        """
+        # ── 0) 본문 셸: 워크스페이스 껍데기·스플리터·사이드 메뉴·시스템 패널 ──
         try:
-            self.export_section.mv_preview.attach_engine(
-                self.audio_editor_panel._playback_engine)
-        except Exception:
-            pass
-        # MV 탭 트랜스포트 버튼 → 공유 오디오 엔진 제어(메인탭과 동일 경로)
-        self.export_section.mv_preview.play_toggled.connect(self._on_mv_play_toggle)
-        self.export_section.mv_preview.stop_clicked.connect(self._stop_integrated_playback)
-        # 효과 편집 모달(메인 창 중앙) — 카메라·시각화 효과 사용자 편집 진입점
-        self.export_section.mv_preview.edit_effects_clicked.connect(
-            self._on_edit_effects_clicked)
-        # 자막 드래그 좌표를 즉시 설정에 저장해 재실행 시에도 위치가 유지되게 한다.
-        self.export_section.mv_preview.sub_position_changed.connect(
-            lambda _x, _y: self._save_settings())
-        # LRC/오디오 변경 → 디바운스 후 미리보기 갱신(타이핑마다 재렌더 방지).
-        # 단어 단위 타이밍(<mm:ss.xx>)은 preview(Enhanced LRC)가 진실 공급원이므로
-        # lyrics_edit(평문 가사)가 아니라 preview.textChanged를 관찰한다.
-        self._mv_refresh_timer = QTimer(self)
-        self._mv_refresh_timer.setSingleShot(True)
-        self._mv_refresh_timer.setInterval(500)
-        self._mv_refresh_timer.timeout.connect(self._mv_refresh_scenes)
-        # 효과 모달 라이브 미리보기 디바운스(슬라이더 드래그마다 재렌더 방지)
-        self._mv_fx_preview_timer = QTimer(self)
-        self._mv_fx_preview_timer.setSingleShot(True)
-        self._mv_fx_preview_timer.setInterval(150)
-        self._mv_fx_preview_timer.timeout.connect(self._flush_fx_live_preview)
-        # QTextEdit.textChanged()는 인자가 없으므로 가변 인자 람다로 받는다(구버전: 0개 시그널에
-        # lambda _ 연결로 매 변경마다 TypeError가 났음).
-        self.preview.textChanged.connect(lambda *_: self._mv_schedule_refresh())
-        self.audio_edit.textChanged.connect(lambda _: self._mv_schedule_refresh())
+            self._build_shell_deferred()
+        except Exception as e:
+            print(f"[시작] 셸 조립 실패: {e}", file=sys.stderr)
+        # ── 1) 가사/LRC 섹션 — 메인 탭 가시 영역이므로 가장 먼저 채운다 ──
+        # (워크스페이스 조립의 take_denoise가 이 섹션을 참조하므로 순서 보장)
+        try:
+            self._build_lyrics_section_deferred()
+        except Exception as e:
+            print(f"[시작] 가사 섹션 조립 실패: {e}", file=sys.stderr)
+        # ── 2) 오디오 편집기 패널 + 워크스페이스 조립 ──────────────────
+        try:
+            self._build_workspace_deferred()
+        except Exception as e:
+            print(f"[시작] 워크스페이스 조립 실패: {e}", file=sys.stderr)
+        # ── 3) 설정 섹션 (SettingsSection) — 왼쪽 '오디오 파일 설정' 탭 ──
+        try:
+            self._build_settings_section_deferred()
+        except Exception as e:
+            print(f"[시작] 설정 섹션 조립 실패: {e}", file=sys.stderr)
+        # ── 4) MV 내보내기 섹션 (ExportSection) — 사이드 탭 2번(숨은 탭) ──
+        try:
+            self._build_export_section_deferred()
+        except Exception as e:
+            print(f"[시작] MV 내보내기 섹션 조립 실패: {e}", file=sys.stderr)
 
+        # ── 5) 설정 복원(설정 섹션 부분) + 레이아웃 보정 ────────────────
+        self._apply_settings_section()
+        if getattr(self, "chk_waveform_visible", None) is not None:
+            self._deferred_layout_setup()
+
+        # ── 6) MV 설정 복원 + 초기 미리보기 갱신 — 모든 지연 위젯 준비 완료 후 ──
+        try:
+            self._apply_mv_settings_deferred()
+        except Exception as e:
+            print(f"[시작] MV 초기화 실패: {e}", file=sys.stderr)
+
+    def _build_shell_deferred(self):
+        """본문 셸 조립(페이즈 B-0): 워크스페이스 껍데기·스플리터·사이드 메뉴.
+
+        첫 페인트 직후 가장 먼저 수행한다. vsplitter.addWidget가 트리 전체의 첫
+        스타일/레이아웃 폴리를 강제하는 지점(~900ms 콜드)이므로, 이 시점부터
+        이후 청크들이 그 비용을 분할 흡수한다.
+        """
+        # 워크스페이스 껍데기 — 내용물(패널/툴바)은 _build_workspace_deferred가 채운다.
         self.audio_workspace = QFrame(self)
         self.audio_workspace.setProperty("section", True)
-        workspace_layout = QVBoxLayout(self.audio_workspace)
-        workspace_layout.setContentsMargins(6, 4, 6, 4)
-        workspace_layout.setSpacing(2)
-        workspace_toolbar = QHBoxLayout()
-        workspace_toolbar.setContentsMargins(4, 0, 4, 0)
-        workspace_toolbar.setSpacing(6)
-        # 설정 패널의 '찾기' 버튼은 그대로 두고, 툴바에는 별도 '오디오 열기' 버튼을 둔다.
-        self.btn_audio_open = QPushButton("보컬 불러오기")
-        self.btn_audio_open.setProperty("secondary", True)
-        self.btn_audio_open.clicked.connect(self.browse_audio)
-        workspace_toolbar.addWidget(self.btn_audio_open)
-        workspace_toolbar.addWidget(
-            self.audio_editor_panel.take_instrumental_open_button()
-        )
-        self.preview_section.move_controls_to(workspace_toolbar)
-        # 재생/정지/구간 반복 버튼을 재생 슬라이더 왼쪽에 순서대로 배치
-        btn_play_toggle, btn_stop = self.preview_section.take_play_stop_controls()
-        self.audio_editor_panel.insert_play_stop_controls(
-            btn_play_toggle, btn_stop, self.audio_editor_panel.trim_buttons[4]
-        )
-        # 속도/색상 컨트롤을 재생 슬라이더 우측(target_row)으로 이동
-        speed_label, speed_combo, color_label, color_combo = self.preview_section.take_speed_color_controls()
-        self.audio_editor_panel.insert_speed_color_controls(speed_label, speed_combo, color_label, color_combo)
-        # 잡음 제거 버튼을 툴바의 '선택 구간만 남기기' 앞으로 이동
-        btn_denoise = self.lyrics_section.take_denoise()
-        self.audio_editor_panel.insert_denoise_before_keep(btn_denoise)
-        workspace_layout.addLayout(workspace_toolbar)
-
-        # '파형 표시' 체크박스를 패널의 '두 트랙 함께 선택' 왼쪽으로 이동
-        self.chk_waveform_visible = QCheckBox("파형 표시")
-        # 기본값은 항상 체크됨 (V 표시)
-        self.chk_waveform_visible.setChecked(True)
-        # 체크/해제 상태에 따라 글자 색상을 다르게 표시
-        self.chk_waveform_visible.setStyleSheet(
-            "QCheckBox { font-weight: 600; spacing: 6px; padding: 4px 2px; }"
-            "QCheckBox:checked { color: #0F766E; font-weight: 800; }"
-            "QCheckBox:unchecked { color: #94A3B8; }"
-        )
-        self.action_waveform_visible.setChecked(
-            self.chk_waveform_visible.isChecked()
-        )
-        self.audio_editor_panel.insert_waveform_checkbox(self.chk_waveform_visible)
-
-        # 오디오 편집기 툴바를 재생 미리보기 위로 이동
-        self.audio_toolbar = self.audio_editor_panel.take_toolbar()
-        self.audio_toolbar.setVisible(True)
-        workspace_layout.addWidget(self.audio_toolbar)
-        workspace_layout.addWidget(self.preview_section)
-        workspace_layout.addWidget(self.audio_editor_panel, 1)
+        self.workspace_layout = QVBoxLayout(self.audio_workspace)
+        self.workspace_layout.setContentsMargins(6, 4, 6, 4)
+        self.workspace_layout.setSpacing(2)
 
         # ── 배치: 왼쪽 탭(Main / 오디오 파일 설정) ────────────
         # 세로 여유분은 가사/LRC 섹션만 흡수한다. 워크스페이스(툴바/미리보기/파형)는
         # 콘텐츠 자연 높이만큼만 차지하고, 창이 커져도 늘어나지 않는다.
         self.vsplitter = QSplitter(Qt.Vertical)
         self.vsplitter.addWidget(self.audio_workspace)
-        self.vsplitter.addWidget(self.lyrics_section)
-        self.vsplitter.setSizes([self._workspace_natural_height(), 336])
-        self.vsplitter.setStretchFactor(0, 0)
-        self.vsplitter.setStretchFactor(1, 1)
+        # 가사 섹션은 다음 청크에서 이 자리에 삽입된다(_build_lyrics_section_deferred).
+        self._lyrics_placeholder = QLabel("가사 / LRC 편집 불러오는 중…")
+        self._lyrics_placeholder.setProperty("section", True)
+        self._lyrics_placeholder.setAlignment(Qt.AlignCenter)
+        self.vsplitter.addWidget(self._lyrics_placeholder)
+        # setSizes/시그널 배선은 _deferred_layout_setup에서 첫 페인트 후 수행한다
+        # (생성 중 sizeHint 강제 계산은 전체 트리 레이아웃 패스를 두 번 유발했다).
 
         # 탭 위젯 대신 왼쪽 사이드 메뉴 + 스택을 써서 한글 라벨이 가로로 보이게 한다.
+        # 사이드 탭 순서: 0=Main(vsplitter), 1=설정(_build_settings_section_deferred에서 insert),
+        # 2=MV 내보내기(_build_export_section_deferred에서 교체).
         self.side_stack = QStackedWidget()
         self.side_stack.addWidget(self.vsplitter)
-        self.side_stack.addWidget(self.settings_section)
-        self.side_stack.addWidget(self.export_section)
+        self._export_placeholder = QLabel("MV 내보내기 불러오는 중…")
+        self._export_placeholder.setAlignment(Qt.AlignCenter)
+        self.side_stack.addWidget(self._export_placeholder)
 
         self.side_menu = QFrame()
         self.side_menu.setObjectName("sideMenu")
@@ -648,12 +556,253 @@ class MainWindow(QWidget):
         footer_layout.addWidget(self.system_panel)
         side_layout.addWidget(side_footer)
 
-        body = QHBoxLayout()
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(0)
-        body.addWidget(self.side_menu)
-        body.addWidget(self.side_stack, 1)
-        main_layout.addLayout(body, 1)
+        self._body_layout.addWidget(self.side_menu)
+        self._body_layout.addWidget(self.side_stack, 1)
+
+    def _build_lyrics_section_deferred(self):
+        """가사/LRC 섹션 조립(페이즈 B-0): 위젯 생성·별칭 노출·시그널 배선.
+
+        첫 페인트 후 가장 먼저 수행한다. 기존 _build_ui의 가사 블록과 동일하며,
+        플레이스홀더를 실제 섹션으로 교체하고 저장된 가사 텍스트를 복원한다.
+        """
+        from ui.lyrics_section import LyricsSection
+        self.lyrics_section = LyricsSection()
+        self.progress = self.lyrics_section.progress
+        self.elapsed_label = self.lyrics_section.elapsed_label
+        self.apply_result_label = self.lyrics_section.apply_result_label
+        self.song_combo = self.lyrics_section.song_combo
+        self.lyrics_section.song_selected.connect(self._on_song_selected)
+        self.lyrics_section.song_refresh_clicked.connect(self._load_ace_songs)
+        # 하위 호환: 기존 코드에서 self.xxx 로 접근 가능하도록 노출
+        self.lyrics_edit = self.lyrics_section.lyrics_edit
+        self.preview = self.lyrics_section.preview
+        self.preview.textChanged.connect(self._refresh_preview_parsed)
+        # QTextEdit.textChanged()는 인자가 없으므로 가변 인자 람다로 받는다(구버전: 0개 시그널에
+        # lambda _ 연결로 매 변경마다 TypeError가 났음).
+        self.preview.textChanged.connect(lambda *_: self._mv_schedule_refresh())
+        self.lyrics_edit = self.lyrics_section.lyrics_edit
+        self.lyrics_edit.textChanged.connect(self._sync_lrc_from_lyrics)
+        # LRC 미리보기 되돌리기/다시 실행 단축키
+        QShortcut(QKeySequence.Undo, self.preview).activated.connect(self.undo_preview)
+        QShortcut(QKeySequence.Redo, self.preview).activated.connect(self.redo_preview)
+        self.preview.viewport().installEventFilter(self)
+        self.preview.installEventFilter(self)
+        self.btn_apply = self.lyrics_section.btn_apply
+        self.btn_compare = self.lyrics_section.btn_compare
+        self.btn_revert = self.lyrics_section.btn_revert
+        self.btn_auto_offset = self.lyrics_section.btn_auto_offset
+        self.line_offset_spin = self.lyrics_section.line_offset_spin
+        self.btn_line_offset = self.lyrics_section.btn_line_offset
+        self.offset_spin = self.lyrics_section.offset_spin
+        self.btn_offset = self.lyrics_section.btn_offset
+        self._highlighter = LrcHighlighter(self.lyrics_section.preview.document())
+        self.btn_gen = self.lyrics_section.btn_gen
+        self.btn_denoise = self.lyrics_section.btn_denoise
+
+        # LyricsSection 시그널 연결
+        self.lyrics_section.apply_clicked.connect(self.apply_to_ace)
+        self.lyrics_section.compare_clicked.connect(self.compare_lrc)
+        self.lyrics_section.revert_clicked.connect(self.revert_lrc)
+        self.lyrics_section.undo_clicked.connect(self.undo_preview)
+        self.lyrics_section.redo_clicked.connect(self.redo_preview)
+        self.lyrics_section.auto_offset_clicked.connect(self.apply_auto_offset)
+        self.lyrics_section.line_offset_clicked.connect(self.apply_line_offset)
+        self.lyrics_section.offset_clicked.connect(self.apply_offset)
+        self.lyrics_section.gen_clicked.connect(self.on_gen_toggle)
+        self.lyrics_section.denoise_clicked.connect(self.open_denoise)
+
+        # 플레이스홀더를 실제 섹션으로 교체(워크스페이스 다음 자리 = 인덱스 1).
+        idx = self.vsplitter.indexOf(self._lyrics_placeholder)
+        self.vsplitter.insertWidget(idx if idx >= 0 else 1, self.lyrics_section)
+        self._lyrics_placeholder.deleteLater()
+
+        # 저장된 가사/LRC 텍스트 복원(_apply_settings_to_ui에서 이동).
+        lyrics_text = self._settings.get("lyrics_text")
+        if isinstance(lyrics_text, str) and lyrics_text.strip():
+            self._preview_set_text(lyrics_text)
+        # 곡 목록 로드(song_combo 채움 — 지연 조립된 위젯이 필요로 함).
+        self._load_ace_songs()
+
+    def _build_workspace_deferred(self):
+        """워크스페이스 조립(페이즈 B-1): 미리보기 섹션·패널 생성, 신호 연결, 툴바 재배치."""
+        # ── 재생 미리보기 섹션 (PreviewSection) — 콜드 ~895ms를 흡수해
+        # 첫 페인트를 블로킹했기 위해 이 시점으로 이동했다(시작 속도 개선 4차).
+        from ui.preview_section import PreviewSection
+        self.preview_section = PreviewSection()
+        self.preview_section.set_compact_mode()
+        # 자막 미리보기 라벨 스타일 초기 적용(MV 내보내기 미리보기와 통일).
+        # export_section은 아직 없으므로 _apply_lyric_label_style의 getattr 가드가
+        # 기본 폰트 크기를 사용한다 — MV 초기화(_apply_mv_settings_deferred)에서
+        # 실제 값으로 재적용된다.
+        self._apply_lyric_label_style()
+        # 색상 콤보박스 항목에 실제 색상 스와치/글자색 적용
+        self.preview_section.update_color_combo_colors(
+            self._color_state["past"], self._color_state["future"])
+        # 하위 호환: 기존 코드에서 self.xxx 로 접근 가능하도록 노출
+        self.preview_lyric_label = self.preview_section.preview_lyric_label
+        self.preview_time_label = self.preview_section.preview_time_label
+        self.preview_slider = self.preview_section.preview_slider
+        self.btn_play_toggle = self.preview_section.btn_play_toggle
+        self.btn_stop = self.preview_section.btn_stop
+        self.speed_combo = self.preview_section.speed_combo
+        self.color_combo = self.preview_section.color_combo
+
+        # PreviewSection 시그널 연결
+        self.preview_section.play_toggled.connect(self._on_play_toggle)
+        self.preview_section.stop_clicked.connect(self._stop_integrated_playback)
+        self.preview_section.slider_moved.connect(self._on_slider_moved)
+        self.preview_slider.sliderPressed.connect(self._on_slider_pressed)
+        self.preview_slider.sliderReleased.connect(self._on_slider_released)
+        self.preview_section.speed_changed.connect(self._on_speed_changed)
+        self.preview_section.color_changed.connect(self._on_color_changed)
+
+        from audio_editor import AudioEditorPanel
+        self.audio_editor_panel = AudioEditorPanel(self)
+        self.audio_editor_panel.set_compact_mode()
+        self.action_link_tracks.setChecked(
+            self.audio_editor_panel.chk_link_selection.isChecked()
+        )
+        self.action_link_tracks.toggled.connect(
+            self.audio_editor_panel.chk_link_selection.setChecked
+        )
+        self.audio_editor_panel.chk_link_selection.toggled.connect(
+            self.action_link_tracks.setChecked
+        )
+        self.audio_editor_panel.position_changed.connect(self._on_integrated_position_changed)
+        self.audio_editor_panel.lrc_updated.connect(self._apply_lrc_from_editor)
+        self.audio_editor_panel.track_loaded.connect(self._on_audio_track_loaded)
+        self.audio_editor_panel.track_load_failed.connect(self._on_audio_track_load_failed)
+        self.audio_editor_panel.subtitle_clicked.connect(self._on_subtitle_clicked)
+        self.audio_editor_panel.playback_state_changed.connect(lambda _: self._update_play_btn())
+
+        workspace_toolbar = QHBoxLayout()
+        workspace_toolbar.setContentsMargins(4, 0, 4, 0)
+        workspace_toolbar.setSpacing(6)
+        # 설정 패널의 '찾기' 버튼은 그대로 두고, 툴바에는 별도 '오디오 열기' 버튼을 둔다.
+        self.btn_audio_open = QPushButton("보컬 불러오기")
+        self.btn_audio_open.setProperty("secondary", True)
+        self.btn_audio_open.clicked.connect(self.browse_audio)
+        workspace_toolbar.addWidget(self.btn_audio_open)
+        workspace_toolbar.addWidget(
+            self.audio_editor_panel.take_instrumental_open_button()
+        )
+        self.preview_section.move_controls_to(workspace_toolbar)
+        # 재생/정지/구간 반복 버튼을 재생 슬라이더 왼쪽에 순서대로 배치
+        btn_play_toggle, btn_stop = self.preview_section.take_play_stop_controls()
+        self.audio_editor_panel.insert_play_stop_controls(
+            btn_play_toggle, btn_stop, self.audio_editor_panel.trim_buttons[4]
+        )
+        # 속도/색상 컨트롤을 재생 슬라이더 우측(target_row)으로 이동
+        speed_label, speed_combo, color_label, color_combo = self.preview_section.take_speed_color_controls()
+        self.audio_editor_panel.insert_speed_color_controls(speed_label, speed_combo, color_label, color_combo)
+        # 잡음 제거 버튼을 툴바의 '선택 구간만 남기기' 앞으로 이동
+        btn_denoise = self.lyrics_section.take_denoise()
+        self.audio_editor_panel.insert_denoise_before_keep(btn_denoise)
+        self.workspace_layout.addLayout(workspace_toolbar)
+
+        # '파형 표시' 체크박스를 패널의 '두 트랙 함께 선택' 왼쪽으로 이동
+        self.chk_waveform_visible = QCheckBox("파형 표시")
+        # 기본값은 항상 체크됨 (V 표시)
+        self.chk_waveform_visible.setChecked(True)
+        # 체크/해제 상태에 따라 글자 색상을 다르게 표시
+        self.chk_waveform_visible.setStyleSheet(
+            "QCheckBox { font-weight: 600; spacing: 6px; padding: 4px 2px; }"
+            "QCheckBox:checked { color: #0F766E; font-weight: 800; }"
+            "QCheckBox:unchecked { color: #94A3B8; }"
+        )
+        self.action_waveform_visible.setChecked(
+            self.chk_waveform_visible.isChecked()
+        )
+        self.audio_editor_panel.insert_waveform_checkbox(self.chk_waveform_visible)
+
+        # 오디오 편집기 툴바를 재생 미리보기 위로 이동
+        self.audio_toolbar = self.audio_editor_panel.take_toolbar()
+        self.audio_toolbar.setVisible(True)
+        self.workspace_layout.addWidget(self.audio_toolbar)
+        self.workspace_layout.addWidget(self.preview_section)
+        self.workspace_layout.addWidget(self.audio_editor_panel, 1)
+
+        # MV 미리보기 ↔ 공유 오디오 엔진 동기화(스크럽↔재생 위치 양방향)
+        try:
+            self.export_section.mv_preview.attach_engine(
+                self.audio_editor_panel._playback_engine)
+        except Exception:
+            pass
+
+    def _build_settings_section_deferred(self):
+        """설정 섹션 조립(페이즈 B-2): SettingsSection 생성·별칭 노출·신호 연결."""
+        from ui.settings_section import SettingsSection
+        # ── 설정 섹션 (SettingsSection) — 왼쪽 '오디오 파일 설정' 탭 ──
+        self.settings_section = SettingsSection()
+        # 하위 호환: 기존 코드에서 self.xxx 로 접근 가능하도록 노출
+        self.server_status = self.settings_section.server_status
+        self.btn_server_toggle = self.settings_section.btn_server_toggle
+        self.btn_health = self.settings_section.btn_health
+        self.audio_edit = self.settings_section.audio_edit
+        self.lang_combo = self.settings_section.lang_combo
+        self.model_combo = self.settings_section.model_combo
+        self.compute_combo = self.settings_section.compute_combo
+        self.engine_combo = self.settings_section.engine_combo
+        self.timing_combo = self.settings_section.timing_combo
+
+        # SettingsSection 시그널 연결
+        self.settings_section.server_toggle_clicked.connect(self._on_server_toggle)
+        self.settings_section.health_check_clicked.connect(self.check_health)
+        self.settings_section.audio_browse_clicked.connect(self.browse_audio)
+        self.settings_section.settings_changed.connect(self._save_settings)
+        self.lang_combo.currentTextChanged.connect(lambda _: self._save_settings())
+        self.model_combo.currentTextChanged.connect(lambda _: self._save_settings())
+        self.compute_combo.currentTextChanged.connect(lambda _: self._save_settings())
+        self.model_combo.currentTextChanged.connect(lambda _: self._update_compute_combo())
+        self.engine_combo.currentTextChanged.connect(lambda _: self._update_model_combo())
+        self.engine_combo.currentTextChanged.connect(lambda _: self._save_settings())
+        self.timing_combo.currentTextChanged.connect(lambda _: self._update_model_combo())
+        self.timing_combo.currentTextChanged.connect(lambda _: self._save_settings())
+        self.audio_edit.textChanged.connect(self._on_audio_path_changed)
+        self.audio_edit.textChanged.connect(lambda _: self._mv_schedule_refresh())
+        # 사이드 탭 순서 유지: 0=Main, 1=설정, 2=MV 내보내기
+        self.side_stack.insertWidget(1, self.settings_section)
+
+    def _build_export_section_deferred(self):
+        """MV 내보내기 섹션 조립(페이즈 B-3): ExportSection 생성·시그널 연결·탭 교체."""
+        from ui.export_section import ExportSection
+        self.export_section = ExportSection()
+        self.export_section.export_clicked.connect(self.on_export_clicked)
+        self.export_section.cancel_clicked.connect(self._on_export_cancel)
+        self.export_section.cover_browse_clicked.connect(self._browse_cover_image)
+        self.export_section.clear_cover_clicked.connect(self._clear_cover_image)
+        self.export_section.settings_changed.connect(self._mv_settings_changed)
+        # 재생 엔진과 미리보기 동기화(스크럽↔재생 위치 양방향)는
+        # 워크스페이스 청크에서 패널 생성 후 연결한다.
+        # MV 탭 트랜스포트 버튼 → 공유 오디오 엔진 제어(메인탭과 동일 경로)
+        self.export_section.mv_preview.play_toggled.connect(self._on_mv_play_toggle)
+        self.export_section.mv_preview.stop_clicked.connect(self._stop_integrated_playback)
+        # 효과 편집 모달(메인 창 중앙) — 카메라·시각화 효과 사용자 편집 진입점
+        self.export_section.mv_preview.edit_effects_clicked.connect(
+            self._on_edit_effects_clicked)
+        # 자막 드래그 좌표를 즉시 설정에 저장해 재실행 시에도 위치가 유지되게 한다.
+        self.export_section.mv_preview.sub_position_changed.connect(
+            lambda _x, _y: self._save_settings())
+        # LRC/오디오 변경 → 디바운스 후 미리보기 갱신(타이핑마다 재렌더 방지).
+        # 단어 단위 타이밍(<mm:ss.xx>)은 preview(Enhanced LRC)가 진실 공급원이므로
+        # lyrics_edit(평문 가사)가 아니라 preview.textChanged를 관찰한다.
+        self._mv_refresh_timer = QTimer(self)
+        self._mv_refresh_timer.setSingleShot(True)
+        self._mv_refresh_timer.setInterval(500)
+        self._mv_refresh_timer.timeout.connect(self._mv_refresh_scenes)
+        # 효과 모달 라이브 미리보기 디바운스(슬라이더 드래그마다 재렌더 방지)
+        self._mv_fx_preview_timer = QTimer(self)
+        self._mv_fx_preview_timer.setSingleShot(True)
+        self._mv_fx_preview_timer.setInterval(150)
+        self._mv_fx_preview_timer.timeout.connect(self._flush_fx_live_preview)
+
+        # 사이드 탭 2번의 플레이스홀더를 실제 섹션으로 교체(순서 유지: 0=Main, 1=설정, 2=MV).
+        idx = self.side_stack.indexOf(self._export_placeholder)
+        self.side_stack.insertWidget(idx if idx >= 0 else 2, self.export_section)
+        self._export_placeholder.deleteLater()
+
+    def _deferred_layout_setup(self):
+        """첫 페인트 후: 사이드 탭 초기화 + 파형 표시 동기화 + 스플리터 크기 보정."""
         self.set_side_tab(0)
         self.chk_waveform_visible.toggled.connect(
             self._on_waveform_visibility_changed
@@ -664,26 +813,68 @@ class MainWindow(QWidget):
         self.action_waveform_visible.toggled.connect(
             self.chk_waveform_visible.setChecked
         )
+        self.vsplitter.setSizes([self._workspace_natural_height(), 336])
+        self.vsplitter.setStretchFactor(0, 0)
+        self.vsplitter.setStretchFactor(1, 1)
         self._on_waveform_visibility_changed(
             self.chk_waveform_visible.isChecked()
         )
 
-        # 시스템 사용량 모니터는 UI를 막지 않도록 별도 스레드에서 수집한다.
-        self._system_monitor = SystemMonitorWorker(self)
-        self._system_monitor.sample_ready.connect(self.system_panel.update_sample)
-        self._system_monitor.start()
+    def _start_system_monitor(self):
+        """지연 시작: 시스템 사용량 모니터 스레드(nvidia-smi 서브프로세스).
 
-        self._update_compute_combo()
-        self.status_label = QLabel("")
-        main_layout.addWidget(self.status_label)
+        QTimer.singleShot(1500, 바인딩 메서드)는 close() 이후에도 도착할 수 있다.
+        closeEvent가 워커 정리를 먼저 수행한 뒤 단일샷이 발화하면, 정리된 창에
+        새 QThread가 만들어지고 직후 deleteLater로 창이 파괴되면서 실행 중인
+        스레드와 함께 네이티브 크래시(0xC0000409)가 난다. 따라서:
+        1) _closing 플래그로 종료 후 지연 생성을 차단하고,
+        2) C++ 객체/패널 유효성을 이중 검사한다(shiboken6).
+        """
+        if getattr(self, "_closing", False):
+            return
+        try:
+            import shiboken6
+            if not shiboken6.isValid(self):
+                return
+            panel = getattr(self, "system_panel", None)
+            if panel is None or not shiboken6.isValid(panel):
+                return
+        except Exception:
+            return
+        try:
+            self._system_monitor = SystemMonitorWorker(self)
+            self._system_monitor.sample_ready.connect(self.system_panel.update_sample)
+            self._system_monitor.start()
+            # 창을 닫지 않고 프로세스가 종료되는 경로(예: qApp.quit())에서도
+            # 실행 중 QThread가 창 C++ 파괴와 함께 abort되지 않도록 안전망 연결.
+            qapp = QApplication.instance()
+            if qapp is not None:
+                qapp.aboutToQuit.connect(self._stop_system_monitor)
+        except Exception as e:
+            print(f"[시작] 시스템 모니터 시작 실패: {e}", file=sys.stderr)
 
-        # 서버 상태 확인은 백그라운드에서 수행해 UI 블로킹/시작 지연을 막습니다.
-        self._health_worker = HealthCheckWorker()
-        self._health_worker.finished.connect(self._on_health_checked)
-        self._health_worker.start()
+    def _stop_system_monitor(self):
+        """시스템 모니터 스레드를 정리한다. 멱등(여러 번 호출 가능)."""
+        mon = getattr(self, "_system_monitor", None)
+        self._system_monitor = None
+        if mon is None:
+            return
+        try:
+            if mon.isRunning():
+                mon.stop()
+                # nvidia-smi 조회가 진행 중일 수 있으므로 최대 조회 시간보다 길게 기다린다.
+                mon.wait(5000)
+        except Exception:
+            pass
 
     def _panel_action(self, method_name, *args):
-        return lambda: getattr(self.audio_editor_panel, method_name)(*args)
+        def _run():
+            # 패널은 첫 페인트 후 생성되므로 클릭 시점에 없으면 무시한다.
+            panel = getattr(self, "audio_editor_panel", None)
+            if panel is None:
+                return
+            getattr(panel, method_name)(*args)
+        return _run
 
     def set_side_tab(self, index: int) -> None:
         """왼쪽 사이드 메뉴에서 선택한 화면으로 전환한다."""
@@ -705,9 +896,9 @@ class MainWindow(QWidget):
 
     def _on_health_checked(self, ok, model, compute_type, transcription_engine="", timing_engine=""):
         if ok:
-            self.server_status.setText(f"서버 상태: 실행 중 ({model}, {compute_type})")
+            self._set_server_status(f"서버 상태: 실행 중 ({model}, {compute_type})")
         else:
-            self.server_status.setText("서버 상태: 중지됨")
+            self._set_server_status("서버 상태: 중지됨")
 
     def _load_ace_songs(self):
         """Yue2 Studio 라이브러리에서 곡 목록을 읽어 콤보박스에 채웁니다."""
@@ -952,16 +1143,24 @@ class MainWindow(QWidget):
             self.status_label.setText("서버가 중지되었습니다.")
         self._update_server_btn()
 
+    def _set_server_status(self, text):
+        """서버 상태 라벨 갱신. 설정 섹션은 첫 페인트 후 만들어지므로 hasattr 가드로 보호한다."""
+        st = getattr(self, "server_status", None)
+        if st is not None:
+            st.setText(text)
+
     def check_health(self):
+        import requests
         try:
             r = requests.get(f"{SERVER_URL}/health", timeout=3)
             if r.status_code == 200:
                 info = r.json()
-                self.server_status.setText(f"서버 상태: 실행 중 ({info.get('model','')}, {info.get('compute_type','')})")
+                self._set_server_status(
+                    f"서버 상태: 실행 중 ({info.get('model','')}, {info.get('compute_type','')})")
                 return True
         except Exception:
             pass
-        self.server_status.setText("서버 상태: 중지됨")
+        self._set_server_status("서버 상태: 중지됨")
         return False
 
     def generate(self):
@@ -988,6 +1187,7 @@ class MainWindow(QWidget):
             return
 
         try:
+            import requests
             r = requests.get(f"{SERVER_URL}/health", timeout=3)
             info = r.json() if r.status_code == 200 else None
         except Exception:
@@ -1275,6 +1475,7 @@ class MainWindow(QWidget):
             self.export_section.set_warnings([])
             return
         try:
+            import soundfile as sf   # 시작 시간 절감을 위해 지연 임포트
             duration_s = max(0.0, float(sf.info(audio_path).duration))
         except Exception:
             duration_s = 0.0
@@ -1354,8 +1555,19 @@ class MainWindow(QWidget):
         self.export_section.mv_preview.apply_opts(opts)
 
     def _mv_settings_changed(self):
+        if getattr(self, "_restoring_mv", False):
+            return  # 복원 중 연쇄 emit 무시 → 첫 페인트 후 _mv_initial_apply 1회로 통합
         self._save_settings()
         self._mv_apply_opts()
+
+    def _mv_initial_apply(self):
+        """첫 페인트 후 MV 옵션을 1회 적용하고 씬 갱신을 예약한다.
+
+        시작 시점에 설정 복원이 위젯 신호를 연쇄 발화시켜 렌더러 재구성이
+        중복되던 것을 단일화한다(시작 속도 개선, 2026-12-14 측정).
+        """
+        self._mv_apply_opts()
+        self._mv_schedule_refresh()
 
     def _browse_cover_image(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -1394,6 +1606,7 @@ class MainWindow(QWidget):
                 "가사(LRC)가 비어 있습니다.\n타이밍 생성 후 다시 시도하세요.")
             return
         try:
+            import soundfile as sf   # 시작 시간 절감을 위해 지연 임포트
             duration_s = max(0.0, float(sf.info(audio_path).duration))
         except Exception:
             duration_s = 0.0
@@ -2115,6 +2328,9 @@ class MainWindow(QWidget):
         HelpDialog(self).exec()
 
     def closeEvent(self, event):
+        # 종료 시작 표시: 지연 단일샷(_start_system_monitor)이 close 이후에
+        # 도착해 정리된 창에 새 워커 스레드를 만들지 못하게 한다.
+        self._closing = True
         self._save_settings()
         # 타이밍 생성 워커(QThread)를 정리한다. 실행 중 스레드가 그대로 소멸하면
         # 프로세스가 abort되므로 terminate 후 종료를 기다린다.
@@ -2166,10 +2382,7 @@ class MainWindow(QWidget):
                         except Exception:
                             pass
             self._health_worker = None
-        if getattr(self, "_system_monitor", None) is not None:
-            self._system_monitor.stop()
-            # nvidia-smi 조회가 진행 중일 수 있으므로 최대 조회 시간보다 길게 기다린다.
-            self._system_monitor.wait(5000)
+        self._stop_system_monitor()
         # 설치한 두 필터(뷰포트/위젯)를 모두 제거한다. 하나만 지우면
         # 위젯 C++ 객체 파괴 직후 이벤트가 도달해 RuntimeError가 난다.
         try:
@@ -2204,6 +2417,14 @@ def main():
         sys.exit(0)
     # 락 객체가 가비지 컬렉션되지 않도록 보관
     app._instance_lock = _instance_lock
+
+    # 셸-퍼스트 시작(시작 속도 개선 5차, 2026-12-14 매트릭스 측정): 앱 전역 QSS를
+    # show() 전에 적용하면 첫 창 표시가 캐스케이드에 블로킹돼 986-1340ms가 걸린다
+    # (QSS 없는 베어 창 458-784ms 대비 +600-700ms). 창을 먼저 표시해 체감 대기 시간을
+    # 단축하고, 표시 직후 이벤트 루프 진입 전에 스타일·폰트를 적용한다.
+    w = MainWindow()
+    w.show()
+
     _apply_design_system(app)
     # ACE-Step Studio와 동일한 Inter 폰트 로드
     font_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "Inter[opsz,wght].ttf")
@@ -2214,8 +2435,7 @@ def main():
             families = QFontDatabase.applicationFontFamilies(fid)
             if families:
                 app.setFont(QFont(families[0], 10))
-    w = MainWindow()
-    w.show()
+
     sys.exit(app.exec())
 
 

@@ -9,15 +9,23 @@ Studio를 종료할 필요가 없고, 변경 사항이 Studio 화면과 Activity
 import json
 import itertools
 
-import requests
-
 MCP_URL = "http://127.0.0.1:8791/mcp"
 REQUIRED_TOOLS = {"karaoke_set", "library_song_update"}
 
 # localhost 호출이 프록시 환경변수에 휩쓸리지 않도록 신뢰 환경을 끈 세션을 쓴다.
-_session = requests.Session()
-_session.trust_env = False
+# 앱 시작 시간 절감을 위해 requests 임포트·세션 생성은 첫 MCP 호출 시 지연한다.
+_session = None
 _ids = itertools.count(1)
+
+
+def _get_session():
+    global _session
+    if _session is None:
+        import requests
+        s = requests.Session()
+        s.trust_env = False
+        _session = s
+    return _session
 
 
 class AceStepMcpError(RuntimeError):
@@ -61,6 +69,8 @@ def _format_error(error) -> str:
 
 
 def _post(method: str, params: dict, timeout: float) -> dict:
+    import requests
+
     payload = {
         "jsonrpc": "2.0",
         "id": next(_ids),
@@ -68,7 +78,7 @@ def _post(method: str, params: dict, timeout: float) -> dict:
         "params": params,
     }
     try:
-        response = _session.post(
+        response = _get_session().post(
             MCP_URL,
             json=payload,
             headers={

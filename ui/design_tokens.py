@@ -316,6 +316,15 @@ def _build_design_qss() -> str:
             background-color: {c['primary']};
             border-radius: {r['sm']}px;
         }}
+
+        /* ── 메뉴바 (위젯 단위 setStyleSheet 대체: 시작 시 전체 트리 재폴리시 비용 절감) ── */
+        QMenuBar {{
+            background-color: #F8FAFC;
+            border-bottom: 1px solid #E2E8F0;
+            padding: 2px;
+        }}
+        QMenuBar::item {{ padding: 4px 12px; border-radius: 4px; }}
+        QMenuBar::item:selected {{ background-color: #E2E8F0; }}
     """
 
 

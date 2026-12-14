@@ -52,6 +52,10 @@ class ParseBodyTest(unittest.TestCase):
 
 
 class McpClientTest(unittest.TestCase):
+    def setUp(self):
+        # _session은 지연 생성된다: patch.object 전에 인스턴스를 확정한다.
+        ace_step_mcp._get_session()
+
     def test_is_studio_available(self):
         def post(url, json=None, headers=None, timeout=None):
             tools = [{"name": "karaoke_set"}, {"name": "library_song_update"}]

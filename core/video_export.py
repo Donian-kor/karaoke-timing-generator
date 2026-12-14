@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field
 
-import soundfile as sf
+# soundfile은 _resolve_duration에서 지연 임포트한다(앱 시작 시간 절감).
 from PySide6.QtGui import QImage
 
 from core.mv_compositor import (
@@ -144,6 +144,7 @@ def _resolve_duration(opts: ExportOptions) -> float:
     if opts.duration_s and opts.duration_s > 0:
         return float(opts.duration_s)
     try:
+        import soundfile as sf   # 앱 시작 시간 절감을 위해 지연 임포트
         info = sf.info(opts.audio_path)
         if info.duration <= 0:
             raise ExportError("오디오 길이가 0입니다.")
