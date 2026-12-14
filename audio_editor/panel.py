@@ -234,7 +234,26 @@ class AudioEditorPanel(QWidget):
         self._region_to_spins()
         self._update_target_highlight()
 
+    def _update_compact_panel_height(self):
+        """compact 모드에서 패널 높이를 현재 콘텐츠 크기만큼으로 제한한다.
+
+        파형 높이는 고정값이라 창이 커져도 늘어나지 않으며, 트랙 로딩/표시
+        전환 때 호출하면 상한이 콘텐츠에 맞게 다시 잡힌다.
+        """
+        if not getattr(self, "_compact_mode", False):
+            return
+        lay = self.layout()
+        if lay is None:
+            return
+        hint_h = lay.sizeHint().height()
+        if hint_h > 0:
+            self.setMaximumHeight(hint_h)
+        self.updateGeometry()
+
     def set_compact_mode(self, compact=True):
+        self._compact_mode = compact
+        if not compact:
+            self.setMaximumHeight(16777215)  # QWIDGETSIZE_MAX: 제한 해제
         self.menu_bar.setVisible(not compact)
         self.toolbar_frame.setVisible(not compact)
         self.play_slider.setVisible(True)
@@ -245,6 +264,7 @@ class AudioEditorPanel(QWidget):
             control.setVisible(not compact)
         for control in self._compact_duplicate_controls:
             control.setVisible(not compact)
+        self._update_compact_panel_height()
 
     def take_vocal_open_button(self):
         return ui_layout.take_vocal_open_button(self)
@@ -271,6 +291,7 @@ class AudioEditorPanel(QWidget):
             self.header3.setVisible(False)
             self._grid.setRowStretch(2, 0)
             self.status.setText("3번 트랙(믹싱 미리보기)을 닫았습니다.")
+        self._update_compact_panel_height()
 
     def _update_target_highlight(self):
         """현재 편집 대상 트랙의 파형에 강조 테두리를 입힌다."""
@@ -334,6 +355,7 @@ class AudioEditorPanel(QWidget):
         # 스핀박스 값이 실제 선택 영역과 일치하도록 맞춘다.
         self._region_to_spins()
         self._align_track_view()
+        self._update_compact_panel_height()
 
     def _sync_x_range(self, src):
         """한 파형의 X축 범위를 나머지 파형 플롯에 그대로 복사한다."""

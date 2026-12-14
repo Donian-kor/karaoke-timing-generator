@@ -256,14 +256,18 @@ def build_ui(p):
     p.solo3.setEnabled(False)
 
     # 트랙 높이 슬라이더와 플롯 높이 연결
-    p.height1.valueChanged.connect(lambda v: p.plot1.setFixedHeight(v))
-    p.height2.valueChanged.connect(lambda v: p.plot2.setFixedHeight(v))
-    p.height3.valueChanged.connect(lambda v: p.plot3.setFixedHeight(v))
+    def _apply_plot_height(plot, v):
+        plot.setFixedHeight(v)
+        if hasattr(p, "_update_compact_panel_height"):
+            p._update_compact_panel_height()
+    p.height1.valueChanged.connect(lambda v: _apply_plot_height(p.plot1, v))
+    p.height2.valueChanged.connect(lambda v: _apply_plot_height(p.plot2, v))
+    p.height3.valueChanged.connect(lambda v: _apply_plot_height(p.plot3, v))
     # 슬라이더 기본값을 파형의 기본 높이로 적용한다.
-    # (최소 높이로 두어 창을 키우면 함께 늘어나게 한다.)
+    # (고정 높이: 창이 커져도 파형은 슬라이더 설정 높이대로 유지.)
     for plot, height in ((p.plot1, p.height1), (p.plot2, p.height2),
                          (p.plot3, p.height3)):
-        plot.setMinimumHeight(height.value())
+        plot.setFixedHeight(height.value())
 
     # 볼륨/M/S 변경 시 재생 중이면 현재 위치에서 다시 믹싱해 반영
     p._mix_timer = QTimer(p)
@@ -438,6 +442,8 @@ def set_waveforms_visible(p, visible):
     p._grid.setRowStretch(0, 1 if visible else 0)
     p._grid.setRowStretch(1, 1 if (visible and p.track2 is not None) else 0)
     p._grid.setRowStretch(2, 0)
+    if hasattr(p, "_update_compact_panel_height"):
+        p._update_compact_panel_height()
 
 
 
