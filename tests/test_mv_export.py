@@ -44,7 +44,11 @@ from core.lrc_scene import (
     parse_lrc_to_scenes,
 )
 from core.mv_compositor import (
+    CINEMATIC_RATIO,
+    DRIFT_PERIOD_SEC,
+    DRIFT_RATIO,
     FLASH_ALPHA,
+    LETTERBOX_MAX_BAR_RATIO,
     PAN_SHIFT_RATIO,
     ZOOM_MAX,
     CameraMachine,
@@ -224,6 +228,28 @@ class ComputeFeaturesTest(unittest.TestCase):
         self.assertTrue(np.all(feats.bass_energy == 0))
         self.assertTrue(np.all(feats.total_energy == 0))
 
+    def test_onsets_detected_over_sustained_pad(self):
+        """지속 패드 위 주기적 킥 — E2E 기능테스트 2026-12-14 회귀.
+
+        전역 최대값 비율 임계만 쓰면 패드 RMS가 엔벨로프를 상시 초과해
+        크로싱 엣지가 소멸한다(구버전: 킥 24개 중 1개만 감지). 지역 적응형
+        임계(이동 중앙값 × ONSET_LOCAL_RATIO)가 모든 킥을 잡아야 한다.
+        """
+        duration_s = 8.0
+        t = np.arange(int(self.SR * duration_s)) / self.SR
+        # 지속 패드: 프레임별 RMS ≈ 0.137로 안정적 → 구버전 전역임계(0.54×0.05≈0.027)에 상시 초과
+        sig = 0.16 * np.sin(2 * np.pi * 196 * t) + 0.11 * np.sin(2 * np.pi * 294 * t)
+        kick_starts = [0.5 + i * 0.5 for i in range(14)]   # 0.5s 주기 ≥ 디글리칭 0.4s
+        for ks in kick_starts:
+            m = (t >= ks) & (t < ks + 0.12)
+            sig[m] += 0.85 * np.sin(2 * np.pi * 52 * t[m]) * np.exp(-(t[m] - ks) * 30)
+        with tempfile.TemporaryDirectory() as tmp:
+            feats = compute_features(self._write_wav(tmp, sig), fps=30)
+        self.assertGreaterEqual(len(feats.onsets), 10)
+        missed = [ks for ks in kick_starts
+                  if not any(abs(o - ks) <= 0.15 for o in feats.onsets)]
+        self.assertEqual(missed, [], f"패드 위 온셋 누락: {missed}, 감지={feats.onsets}")
+
 
 def _img_to_rgb_array(img):
     """QImage(RGB32)를 (h, w, 4) uint8 배열로 변환한다(bytesPerLine==w*4)."""
@@ -266,6 +292,39 @@ class RenderFrameSmokeTest(unittest.TestCase):
         self.assertGreater(band_diff(5.3, 7.0), 30)
         # 자막 이전(4.0초, 줄 없음) vs 진행 중(5.3초)
         self.assertGreater(band_diff(4.0, 5.3), 30)
+
+    def test_letterbox_bars_pure_black_and_geometry(self):
+        """레터박스 ON: 상·하단 시네마틱 바가 순검정 + 높이 공식 일치(E2E 회귀).
+
+        구버전에는 바 렌더링 코드가 자체가 없었음(opts 저장만 되고 미사용).
+        """
+        cover = QImage(320, 320, QImage.Format_RGB888)
+        cover.fill(QColor(210, 70, 70))   # 밝은 단색 커버 → OFF면 상단이 밝아야 함
+        scenes, _ = parse_lrc_to_scenes(self.LRC, audio_duration_s=12.0)
+        feats = FeatureTrack(fps=30, bass_energy=np.zeros(360),
+                             total_energy=np.zeros(360), onsets=[])
+        w, h = 640, 360
+        expected_bar = min((h - int(round(w / CINEMATIC_RATIO))) // 2,
+                           int(h * LETTERBOX_MAX_BAR_RATIO))
+        self.assertGreater(expected_bar, 0)
+
+        def render(letterbox):
+            opts = CompositorOpts(width=w, height=h, subs_on=False, grain=False,
+                                  vignette=False, palette_gradient=False,
+                                  letterbox=letterbox)
+            return MvRenderer(scenes, features=feats, cover_img=cover, opts=opts)
+
+        def rgb(img):
+            a = _img_to_rgb_array(img).reshape(h, w, 4)[:, :, :3].astype(np.int32)
+            return a
+
+        arr_on = rgb(render(True).render_frame(2.0))
+        arr_off = rgb(render(False).render_frame(2.0))
+        self.assertLess(arr_on[:expected_bar].mean(), 5.0)     # 상단 바 순검정
+        self.assertLess(arr_on[h - expected_bar:].mean(), 5.0)  # 하단 바 순검정
+        self.assertGreater(arr_off[:expected_bar].mean(), 80.0)  # OFF면 커버 노출
+        # 바 경계 직하행은 커버가 보여야 함 → 바 높이 공식 검증
+        self.assertGreater(arr_on[expected_bar + 4].mean(), 20.0)
 
     def test_render_with_cover_and_effects(self):
         """커버+그레인+비네트 조합 렌더도 크래시 없음."""
@@ -335,6 +394,20 @@ class CameraMachineTest(unittest.TestCase):
         self.assertAlmostEqual(cam.flash_alpha(b + 0.01), FLASH_ALPHA)
         self.assertAlmostEqual(cam.flash_alpha(b + 0.05), FLASH_ALPHA)
         self.assertEqual(cam.flash_alpha(b + 0.2), 0.0)
+
+    def test_drift_pan_bounded_and_varies(self):
+        """켄번즈 드리프트 팬 — E2E 기능테스트 2026-12-14 회귀.
+
+        구버전에는 상시 모션이 없어 배경 차이가 0.08에 불과했음.
+        사인 드리프트가 진폭 제한 내 전 범위를 순회해야 한다.
+        """
+        scenes, feats, cam = self._setup()
+        ts = np.arange(0.0, 30.0, 0.05)
+        vals = [cam.drift_offset_x(t) for t in ts]
+        self.assertLessEqual(max(abs(v) for v in vals), DRIFT_RATIO + 1e-9)
+        self.assertGreater(max(vals) - min(vals), 1.8 * DRIFT_RATIO)   # 30s ≥ 3주기 순회
+        self.assertAlmostEqual(cam.drift_offset_x(2.0),
+                               cam.drift_offset_x(2.0 + DRIFT_PERIOD_SEC), places=9)
 
 
 class PaletteDeterminismTest(unittest.TestCase):

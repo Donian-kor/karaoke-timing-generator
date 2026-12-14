@@ -21,7 +21,13 @@ BASS_HI_HZ = 250.0
 # 온셋 디글리칭 최소 간격(NFR-9): 이 간격 미만 연속 온셋은 첫 것만 보존
 ONSET_MIN_GAP_SEC = 0.4
 
-# 온셋 임계: 전역 최대 에너지의 이 비율 초과 + 무음→발성 크로싱 엣지
+# 온셋 임계: 지역 이동 중앙값(±0.75s) × 이 배수 초과 + 무음→발성 크로싱 엣지.
+# 전역 최대값 비율만 쓰면 지속 패드/믹스 곡에서 엔벨로프가 임계를 상시 초과해
+# 크로싱이 소멸하므로(기능테스트 2026-12-14 발견), 지역 적응형 임계와 병행한다.
+ONSET_LOCAL_RATIO = 3.0
+ONSET_LOCAL_WIN_SEC = 1.5
+
+# 지역 임계 하한: 전역 최대 에너지의 이 비율 + 절대 플로어
 ONSET_THRESHOLD_RATIO = 0.05
 ONSET_THRESHOLD_FLOOR = 0.01
 
@@ -56,7 +62,8 @@ def compute_features(audio_path: str, fps: int = 30) -> FeatureTrack:
 
     - 렌더 fps 그리드: 프레임 크기 = round(sr/fps), 잔여는 절반 이상이면 패딩 프레임.
     - 온셋: 10ms RMS 엔벨로프(timing_offset.energy_envelope 재사용)에서
-      전역 임계(max*0.05, 하한 0.01) 초과 크로싱 엣지를 뽑고 400ms 디글리칭.
+      지역 적응형 임계(이동 중앙값×3 ∨ 전역 max×0.05 ∨ 플로어 0.01) 초과
+      크로싱 엣지를 뽑고 400ms 디글리칭.
     - 무음 입력: 배열은 존재하되 모두 0, onsets 빈 목록(크래시 없음).
     """
     with sf.SoundFile(audio_path) as f:
@@ -108,13 +115,22 @@ def compute_features(audio_path: str, fps: int = 30) -> FeatureTrack:
 
 
 def _detect_onsets(envelope: np.ndarray, sr: int, env_frame_size: int) -> list:
-    """엔벨로프에서 임계 초과 크로싱 엣지 온셋을 뽑고 최소 간격 디글리칭한다."""
+    """엔벨로프에서 임계 초과 크로싱 엣지 온셋을 뽑고 최소 간격 디글리칭한다.
+
+    임계값 = max(지역 이동 중앙값 × ONSET_LOCAL_RATIO, 전역 최대 × RATIO, FLOOR).
+    지역 중앙값이 곡의 밀도 변화(인트로→코러스 등)를 추적해 패드 위 킥도 감지한다.
+    """
     if envelope.size == 0:
         return []
     max_energy = float(np.max(envelope))
     if max_energy <= 0:
         return []
-    threshold = max(max_energy * ONSET_THRESHOLD_RATIO, ONSET_THRESHOLD_FLOOR)
+    global_thr = max(max_energy * ONSET_THRESHOLD_RATIO, ONSET_THRESHOLD_FLOOR)
+    win = max(3, int(round(ONSET_LOCAL_WIN_SEC * sr / env_frame_size)) | 1)
+    pad = win // 2
+    ext = np.pad(envelope, pad, mode="edge")
+    local_med = np.median(np.lib.stride_tricks.sliding_window_view(ext, win), axis=1)
+    threshold = np.maximum(local_med * ONSET_LOCAL_RATIO, global_thr)
     above = envelope > threshold
     # 무음→발성 크로싱: 이번 프레임만 초과하고 직전 프레임은 미초과
     crossing = above.copy()

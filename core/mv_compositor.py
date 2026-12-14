@@ -9,6 +9,7 @@
 UI 의존성은 PySide6 QPainter뿐이며 오프스크린 QImage으로도 동작한다(헤드리스 테스트 가능).
 """
 
+import math
 import random
 from bisect import bisect_right
 from dataclasses import dataclass
@@ -24,15 +25,21 @@ from core.lrc_scene import flatten_lines, locate_line
 
 # ── 카메라 상수 (NFR-9) ──────────────────────────────────────────────
 ZOOM_VERSE = 1.06          # verse: 선형 푸시인 목표 배율
-ZOOM_CHORUS = 1.10         # chorus: 강한 푸시인
+ZOOM_CHORUS = 1.14         # chorus: 강한 푸시인 (기능테스트 2026-12-14: 모션 미미 → 강화)
 ZOOM_DEFAULT = 1.04        # 섹션명 없는 장면의 기본 푸시인
-ZOOM_MAX = 1.12            # 스냅 줌 포함 총 클램프 상한
-SNAP_BUMP = 0.06           # 온셋 스냅 줌 추가량
+ZOOM_MAX = 1.24            # 스냅 줌 포함 총 클램프 상한(SNAP_BUMP↑에 따른 헤드룸)
+SNAP_BUMP = 0.08           # 온셋 스냅 줌 추가량 (0.06→0.08: 비트감 강화)
 SNAP_DECAY_SEC = 0.30      # 스냅 줌 감쇠 시간
 PAN_SHIFT_RATIO = 0.08     # 휘핑 팬 수평 이동량(캔버스 너비 대비)
 PAN_DURATION_SEC = 0.25    # 휘핑 팬 지속(ease-out)
 FLASH_FRAMES = 2           # 장면 경계 화이트 플래시 프레임 수
 FLASH_ALPHA = 0.15         # 플래시 알파 상한
+DRIFT_RATIO = 0.02         # 켄번즈 연속 드리프트 팬 진폭(사인, 캔버스 너비 대비)
+DRIFT_PERIOD_SEC = 9.0     # 드리프트 팬 주기(초) — 켄번즈 모션 가독성 확보
+
+# ── 레터박스 상수 (기능테스트 2026-12-14: 미구현 발견 → 신규) ────────────
+CINEMATIC_RATIO = 2.39          # 시네마틱 콘텐츠 화면비 목표(와이드스크린)
+LETTERBOX_MAX_BAR_RATIO = 0.18  # 한쪽 바 높이 상한(캔버스 높이 대비) — 세로 화면 보호
 
 # ── 효과 상수 ────────────────────────────────────────────────────────
 COVER_MARGIN = 1.30        # 블러 베이스를 캔버스보다 크게 만들어 줌/팬 여백 확보
@@ -157,6 +164,14 @@ class CameraMachine:
         direction = 1.0 if idx % 2 == 0 else -1.0
         return direction * PAN_SHIFT_RATIO * decay
 
+    def drift_offset_x(self, t: float) -> float:
+        """켄번즈 연속 드리프트 팬: 사인 기반 수평 오프셋(캔버스 너비 비율).
+
+        휘핑 팬(경계 이벤트)과 분리된 상시 모션으로 켄번즈 가독성을 확보한다.
+        COVER_MARGIN(1.30)의 좌우 여백보다 항상 작아 가장자리 노출 없음.
+        """
+        return DRIFT_RATIO * math.sin(2.0 * math.pi * t / DRIFT_PERIOD_SEC)
+
     def flash_alpha(self, t: float) -> float:
         """장면 경계 직후 FLASH_FRAMES 프레임 화이트 플래시 알파."""
         idx = bisect_right(self._starts, t) - 1
@@ -268,8 +283,24 @@ class MvRenderer:
         if flash > 0:
             p.fillRect(0, 0, o.width, o.height,
                        QColor(255, 255, 255, int(255 * min(flash, FLASH_ALPHA))))
+        # 레터박스: 그레인/플래시 위에 그려 순검정 유지 (WYSIWYG 일관성)
+        if o.letterbox:
+            bar_h = self._letterbox_bar_height()
+            if bar_h > 0:
+                black = QColor(0, 0, 0)
+                p.fillRect(0, 0, o.width, bar_h, black)
+                p.fillRect(0, o.height - bar_h, o.width, bar_h, black)
         p.end()
         return img
+
+    def _letterbox_bar_height(self) -> int:
+        """시네마틱(2.39:1) 콘텐츠 기준 상·하단 바 높이. 한쪽 상한 LETTERBOX_MAX_BAR_RATIO."""
+        o = self.opts
+        target = int(round(o.width / CINEMATIC_RATIO))
+        spare = o.height - target
+        if spare <= 0:
+            return 0
+        return min(spare // 2, int(o.height * LETTERBOX_MAX_BAR_RATIO))
 
     def _draw_background(self, p: QPainter, t: float):
         o = self.opts
@@ -287,8 +318,9 @@ class MvRenderer:
         o = self.opts
         zoom = self.camera.zoom_at(t)
         pan_dx = self.camera.pan_offset_x(t) * o.width
+        drift_dx = self.camera.drift_offset_x(t) * o.width
         bw, bh = self._blur_pix.width(), self._blur_pix.height()
-        x = (o.width - bw) / 2 + pan_dx
+        x = (o.width - bw) / 2 + pan_dx + drift_dx
         y = (o.height - bh) / 2
         p.save()
         p.setOpacity(COVER_OPACITY)
@@ -323,7 +355,9 @@ class MvRenderer:
                 pf.setBold(False)
                 pfm = QFontMetrics(pf)
                 pw = pfm.horizontalAdvance(prev.full_text)
-                py = o.height * 0.10 + pfm.ascent() / 2
+                # 레터박스 ON이면 상단 바 아래로 내려 가림 방지
+                top_safe = self._letterbox_bar_height() if o.letterbox else 0
+                py = max(o.height * 0.10, top_safe + o.height * 0.05) + pfm.ascent() / 2
                 p.save()
                 p.setOpacity(0.4)
                 p.setPen(QColor(226, 232, 240))
@@ -352,8 +386,12 @@ class MvRenderer:
         if o.show_sections and scene and scene.name:
             sf = QFont()
             sf.setPixelSize(max(12, int(font_px * 0.45)))
+            p.setFont(sf)
             p.setPen(QColor(255, 255, 255, 160))
-            p.drawText(QRectF(o.width * 0.03, o.height * 0.04, o.width * 0.3, font_px),
+            # 레터박스 ON이면 상단 바 아래로 내려 가림 방지
+            badge_y = max(o.height * 0.04,
+                          (self._letterbox_bar_height() if o.letterbox else 0) + o.height * 0.02)
+            p.drawText(QRectF(o.width * 0.03, badge_y, o.width * 0.3, font_px),
                        Qt.AlignLeft | Qt.AlignVCenter, scene.name)
 
     def _draw_grain(self, p: QPainter, frame_idx: int):
