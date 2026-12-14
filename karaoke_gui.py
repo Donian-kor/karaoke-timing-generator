@@ -1439,6 +1439,15 @@ class MainWindow(QWidget):
         if not txt.strip():
             QMessageBox.warning(self, "경고", "편집할 LRC 내용이 없습니다.")
             return
+        # 음수 이동으로 가장 앞 타임스탬프가 0 이하가 되면 00:00.000에 고정되어
+        # 곡 앞부분의 상대 타이밍이 뭉개진다. 시프트 전에 알린다(되돌리기는 가능).
+        first_sec = get_first_word_timestamp(txt)
+        if ms < 0 and first_sec is not None and first_sec * 1000 + ms < 0:
+            QMessageBox.warning(
+                self, "경고",
+                f"{ms:+d}ms 이동 시 가장 앞의 타임스탬프가 00:00.000으로 고정됩니다.\n"
+                "곡 앞부분의 타이밍이 뭉개질 수 있습니다.",
+            )
         new_txt = shift_ts(txt, ms)
         self._preview_set_text(new_txt)
         self._last_enhanced = new_txt
@@ -1525,7 +1534,11 @@ class MainWindow(QWidget):
 
     def eventFilter(self, obj, event):
         preview = getattr(self, "preview", None)
-        preview_viewport = preview.viewport() if preview is not None else None
+        try:
+            preview_viewport = preview.viewport() if preview is not None else None
+        except RuntimeError:
+            # 종료 중 위젯 C++ 객체가 파괴된 뒤 큐에 남아 있던 이벤트가 도달한다.
+            return False
         lyrics_edit = getattr(self, "lyrics_edit", None)
         if obj is preview_viewport and event.type() == QEvent.MouseButtonRelease:
             if event.button() == Qt.LeftButton:
@@ -1794,11 +1807,39 @@ class MainWindow(QWidget):
             except Exception:
                 pass
         self._start_worker = None
+        # 서버 상태 확인 워커(HealthCheckWorker)도 실행 중 소멸되면 프로세스가
+        # abort된다. 요청 timeout이 2초라 보통은 짧게 끝나므로 wait 후 종료를 강제한다.
+        health_worker = getattr(self, "_health_worker", None)
+        if health_worker is not None:
+            if health_worker.isRunning():
+                try:
+                    health_worker.wait(4000)
+                except Exception:
+                    pass
+                if health_worker.isRunning():
+                    try:
+                        health_worker.terminate()
+                        health_worker.wait(2000)
+                    except Exception:
+                        try:
+                            health_worker.kill()
+                        except Exception:
+                            pass
+            self._health_worker = None
         if getattr(self, "_system_monitor", None) is not None:
             self._system_monitor.stop()
             # nvidia-smi 조회가 진행 중일 수 있으므로 최대 조회 시간보다 길게 기다린다.
             self._system_monitor.wait(5000)
-        self.preview.viewport().removeEventFilter(self)
+        # 설치한 두 필터(뷰포트/위젯)를 모두 제거한다. 하나만 지우면
+        # 위젯 C++ 객체 파괴 직후 이벤트가 도달해 RuntimeError가 난다.
+        try:
+            self.preview.viewport().removeEventFilter(self)
+        except RuntimeError:
+            pass
+        try:
+            self.preview.removeEventFilter(self)
+        except RuntimeError:
+            pass
         self.audio_editor_panel.shutdown()
         if self.server_proc is not None and self.server_proc.poll() is None:
             try:

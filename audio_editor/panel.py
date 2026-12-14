@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtMultimedia import QMediaPlayer
 
+from core.lrc_parser import FALLBACK_LAST_LINE_SEC
 from ui.design_tokens import DESIGN_TOKENS, _build_design_qss, _apply_design_system
 from .subtitle_lane import _SubtitleLane
 from .playback_engine import PlaybackEngine
@@ -1248,7 +1249,8 @@ class AudioEditorPanel(QWidget):
 
         entries = []
         for i, item in enumerate(lines):
-            end = lines[i + 1]["start"] if i + 1 < len(lines) else item["start"] + 5.0
+            # 마지막 줄 종료 시각 기준은 core.lrc_parser와 공유한다(기존 5초 → 10초 통일).
+            end = lines[i + 1]["start"] if i + 1 < len(lines) else item["start"] + FALLBACK_LAST_LINE_SEC
             if end <= item["start"]:
                 end = item["start"] + 0.5
             entries.append({

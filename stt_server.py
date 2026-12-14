@@ -306,6 +306,7 @@ def _qwen_refine_line_starts(aligned, phrase_starts, onset_times, max_shift=0.3)
         return aligned
 
     prev_start = -1.0
+    prev_end = -1.0
     for words in aligned:
         if not words:
             continue
@@ -326,6 +327,9 @@ def _qwen_refine_line_starts(aligned, phrase_starts, onset_times, max_shift=0.3)
         # 너무 크게 움직이거나 앞 줄과 겹치면 원래 값을 유지한다.
         if abs(new_start - old_start) > max_shift or new_start <= prev_start + 0.05:
             new_start = old_start
+        # 앞 줄의 마지막 단어 끝보다 당기면 자막 줄이 서로 겹친다.
+        if prev_end >= 0 and new_start < prev_end:
+            new_start = old_start
 
         delta = new_start - old_start
         if abs(delta) > 1e-6:
@@ -333,6 +337,7 @@ def _qwen_refine_line_starts(aligned, phrase_starts, onset_times, max_shift=0.3)
                 word.start += delta
                 word.end += delta
         prev_start = words[0].start
+        prev_end = max(w.end for w in words)
     return aligned
 
 
@@ -411,7 +416,11 @@ def _qwen_align_lines(aligner, audio_path, lines, language,
         if placed is not None:
             for offset, words in enumerate(placed):
                 results[index + offset] = words
-        cursor = max(cursor, last_end + 0.05)
+            cursor = max(cursor, last_end + 0.05)
+        else:
+            # 정렬이 전혀 성공하지 못한 구간이면 다음 묶음이 같은 영역을 반복
+            # 시도하지 않도록 시도한 창의 끝까지 커서를 전진시켜 진행을 보장한다.
+            cursor = max(cursor, min(duration, start + window) + 0.05)
         index += len(group)
 
     if not refine:

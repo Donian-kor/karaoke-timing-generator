@@ -26,6 +26,15 @@ class SyncPlainLrcTextTest(unittest.TestCase):
             "[00:09.66] 고친 가사\n[00:14.84] 고친 두 번째",
         )
 
+    def test_literal_lt_in_lyrics_does_not_block_sync(self):
+        """가사에 리터럴 '<'(예: "<3")가 있어도 단어 태그 오탐으로 보존하면 안 된다."""
+        text_with_lt = "[00:09.66]사랑해 <3\n[00:14.84]두 번째 줄"
+        result = sync_plain_lrc_text(text_with_lt, ["고친 가사", "고친 두 번째"])
+        self.assertEqual(
+            result,
+            "[00:09.66] 고친 가사\n[00:14.84] 고친 두 번째",
+        )
+
     def test_line_count_mismatch_is_noop(self):
         self.assertEqual(sync_plain_lrc_text(PLAIN, ["한 줄만"]), PLAIN)
         self.assertEqual(

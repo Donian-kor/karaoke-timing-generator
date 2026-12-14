@@ -7,6 +7,10 @@ UI 의존성이 없으므로 단독 테스트가 가능하다.
 
 import re
 
+# 마지막 줄의 종료 시각을 추정할 때 쓰는 기본 길이(초).
+# 오디오 편집기 자막 레인(audio_editor/panel.py)과 같은 기준을 공유한다.
+FALLBACK_LAST_LINE_SEC = 10.0
+
 
 def fmt_ts(seconds: float) -> str:
     """초 단위 시간을 LRC 타임스탬프 형식(MM:SS.cc)으로 변환한다."""
@@ -80,7 +84,9 @@ def sync_plain_lrc_text(lrc_text: str, new_lyrics) -> str:
         return lrc_text
 
     # 단어 태그가 있으면 사용자가 편집한 타이밍 결과이므로 보존한다.
-    if "<" in lrc_text:
+    # '<' 문자 하나만 보면 가사에 리터럴 '<'(예: "a<b", "<3")가 있을 때 오탐하므로
+    # 실제 단어 태그 형식으로 확인한다.
+    if re.search(r"<\d{1,3}:\d{1,2}(?:\.\d{1,3})?>", lrc_text):
         return lrc_text
 
     lyrics = [line.strip() for line in new_lyrics if line and line.strip()]
@@ -143,7 +149,7 @@ def parse_lrc_words(text):
     # build word-level data
     result = []
     for i, (start, lyric) in enumerate(entries):
-        next_start = entries[i + 1][0] if i + 1 < len(entries) else start + 10.0
+        next_start = entries[i + 1][0] if i + 1 < len(entries) else start + FALLBACK_LAST_LINE_SEC
         # find word tags <mm:ss.cc>word
         word_matches = list(re.finditer(r"<(\d+):(\d+)\.(\d+)>([^<]*)", lyric))
         words = []

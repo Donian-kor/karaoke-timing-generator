@@ -38,7 +38,11 @@ class ServerStartWorker(QThread):
         env["COMPUTE_TYPE"] = self.compute_type.split()[0]
         env["TRANSCRIPTION_ENGINE"] = self.transcription_engine
         env["TIMING_ENGINE"] = self.timing_engine
-        err_file = os.path.join(tempfile.gettempdir(), "stt_server_err.log")
+        # 고정 이름이면 재시작/동시 실행 시 이전 로그가 덮어써져 원인을 잃는다.
+        err_file = os.path.join(
+            tempfile.gettempdir(),
+            f"stt_server_err_{os.getpid()}_{int(time.time())}.log",
+        )
         try:
             with open(err_file, "w") as ef:
                 self.proc = subprocess.Popen(

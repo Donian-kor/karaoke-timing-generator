@@ -47,7 +47,9 @@ def _query_nvidia_smi():
             timeout=4,
             creationflags=_CREATE_NO_WINDOW,
         )
-    except (OSError, subprocess.SubprocessError):
+    except Exception:
+        # OSError/SubprocessError 외의 예외(출력 디코딩 오류 등)로
+        # 모니터 스레드가 죽지 않도록 broad하게 걸러낸다.
         return None
 
     if completed.returncode != 0:
@@ -98,13 +100,24 @@ class SystemMonitorWorker(QThread):
 
     def run(self):
         if psutil is not None:
-            # 첫 호출은 기준점만 잡고 0을 반환하므로 미리 한 번 호출한다.
-            psutil.cpu_percent(interval=None)
+            try:
+                # 첫 호출은 기준점만 잡고 0을 반환하므로 미리 한 번 호출한다.
+                psutil.cpu_percent(interval=None)
+            except Exception:
+                pass  # 기준점 실패가 워커 전체를 죽이지 않게 한다.
 
         while not self._stop_event.wait(_POLL_INTERVAL_SEC):
-            sample = self._collect()
+            # 수집/전달 중 예외가 나면 스레드가 조용히 죽고 모니터가 멈춘다.
+            try:
+                sample = self._collect()
+            except Exception as exc:
+                print(f"[WARN] 시스템 모니터링 수집 실패: {exc}", flush=True)
+                continue
             if sample is not None:
-                self.sample_ready.emit(sample)
+                try:
+                    self.sample_ready.emit(sample)
+                except Exception:
+                    pass  # 수신측 UI의 예외가 워커 스레드를 죽이지 않게 한다.
 
     def _collect(self):
         sample = {
