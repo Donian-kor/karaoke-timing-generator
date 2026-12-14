@@ -147,6 +147,16 @@ class MvPreviewWidget(QWidget):
         layout.addLayout(scrub_row)
 
     # ---------- 컨텍스트 주입 ----------
+    def get_sub_position(self):
+        """드래그로 확정된 자막 좌표(%). export_section이 옵션 조립 시 사용한다."""
+        return float(self._opts.sub_x), float(self._opts.sub_y)
+
+    def set_sub_position(self, x_pct: float, y_pct: float):
+        """저장된 좌표 복원용. 5~95 클램프 후 즉시 재렌더한다."""
+        self._opts.sub_x = max(SUB_MIN_PCT, min(SUB_MAX_PCT, float(x_pct)))
+        self._opts.sub_y = max(SUB_MIN_PCT, min(SUB_MAX_PCT, float(y_pct)))
+        self._rebuild_renderer()
+
     def set_render_context(self, scenes, features=None, cover_img=None,
                            duration_s=0.0, opts: CompositorOpts = None):
         """렌더 입력 전체를 교체하고 즉시 현재 위치 프레임으로 재렌더한다."""
@@ -167,10 +177,14 @@ class MvPreviewWidget(QWidget):
         """PlaybackEngine과 양방향 동기화: 위치 수신 + 스크럽 시 seek 송신."""
         if engine is None:
             return
-        try:
-            engine.position_changed.disconnect(self._on_engine_position)
-        except (RuntimeError, TypeError):
-            pass
+        import warnings
+        # 미연결 상태 disconnect는 libpyside가 RuntimeWarning을 찍으므로 무시한다.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            try:
+                engine.position_changed.disconnect(self._on_engine_position)
+            except Exception:
+                pass
         engine.position_changed.connect(self._on_engine_position)
         self._engine = engine
 

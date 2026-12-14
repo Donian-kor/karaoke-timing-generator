@@ -24,9 +24,14 @@ from core.timing_offset import shift_ts, detect_audio_onset, get_first_word_time
 from core.ace_step_integration import load_ace_songs, get_lrc_for_song, apply_lrc_to_ace
 from core.ace_step_mcp import is_studio_available
 from core.system_monitor import SystemMonitorWorker
+from core.lrc_scene import parse_lrc_to_scenes
+from core.audio_features import compute_features
+from core.video_export import ExportOptions, sanitize_title
+from core.export_worker import ExportWorker
 from ui.preview_section import PreviewSection
 from ui.settings_section import SettingsSection
 from ui.lyrics_section import LyricsSection
+from ui.export_section import ExportSection
 from ui.lrc_highlighter import LrcHighlighter
 from ui.help_dialog import HelpDialog
 from ui.system_monitor_panel import SystemMonitorPanel
@@ -64,7 +69,7 @@ from PySide6.QtWidgets import (
     QDialog, QSplitter, QColorDialog, QSpinBox, QSlider, QFrame, QMenuBar,
     QStackedWidget,
 )
-from PySide6.QtGui import QColor, QSyntaxHighlighter, QTextCharFormat, QTextCursor, QFont, QWheelEvent, QShortcut, QKeySequence
+from PySide6.QtGui import QColor, QImage, QSyntaxHighlighter, QTextCharFormat, QTextCursor, QFont, QWheelEvent, QShortcut, QKeySequence
 from audio_editor import AudioEditorPanel
 
 YUE_DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", ""), "YuE2 Studio", "data")
@@ -121,6 +126,12 @@ class MainWindow(QWidget):
 
     def _save_settings(self):
         try:
+            # MV 섹션은 _build_ui 후반에 생성되므로 hasattr 가드로 보호한다.
+            mv_data = {}
+            if hasattr(self, "export_section"):
+                sub_x, sub_y = self.export_section.mv_preview.get_sub_position()
+                mv_data = {**self.export_section.collect_settings(),
+                           "sub_x": sub_x, "sub_y": sub_y}
             data = {
                 "transcription_engine": self.engine_combo.currentText(),
                 "timing_engine": self.timing_combo.currentText(),
@@ -134,6 +145,7 @@ class MainWindow(QWidget):
                 "waveform_visible": self.chk_waveform_visible.isChecked(),
                 "audio_path": self.audio_edit.text().strip(),
                 "lyrics_text": self.preview.toPlainText(),
+                "mv": mv_data,
             }
             with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
@@ -261,6 +273,16 @@ class MainWindow(QWidget):
             splitter_sizes = self._settings.get("splitter_sizes")
             if isinstance(splitter_sizes, list) and len(splitter_sizes) == self.vsplitter.count():
                 self.vsplitter.setSizes(splitter_sizes)
+            # MV 내보내기 설정 복원(FR-9) + 미리보기 초기 갱신 예약
+            mv = self._settings.get("mv")
+            if isinstance(mv, dict):
+                self.export_section.load_settings(mv)
+                sub_x, sub_y = mv.get("sub_x"), mv.get("sub_y")
+                if isinstance(sub_x, (int, float)) and isinstance(sub_y, (int, float)):
+                    self.export_section.mv_preview.set_sub_position(
+                        float(sub_x), float(sub_y))
+                self._mv_apply_opts()
+                self._mv_schedule_refresh()
         except Exception:
             pass
 
@@ -460,6 +482,29 @@ class MainWindow(QWidget):
         self.audio_editor_panel.playback_state_changed.connect(lambda _: self._update_play_btn())
         self.audio_edit.textChanged.connect(self._on_audio_path_changed)
 
+        # ── MV 내보내기 섹션 (ExportSection 위젯) — 사이드 탭 3번 ─────
+        self.export_section = ExportSection()
+        self.export_section.export_clicked.connect(self.on_export_clicked)
+        self.export_section.cancel_clicked.connect(self._on_export_cancel)
+        self.export_section.cover_browse_clicked.connect(self._browse_cover_image)
+        self.export_section.clear_cover_clicked.connect(self._clear_cover_image)
+        self.export_section.settings_changed.connect(self._mv_settings_changed)
+        # 재생 엔진과 미리보기 동기화(스크럽↔재생 위치 양방향)
+        try:
+            self.export_section.mv_preview.attach_engine(
+                self.audio_editor_panel._playback_engine)
+        except Exception:
+            pass
+        # LRC/오디오 변경 → 디바운스 후 미리보기 갱신(타이핑마다 재렌더 방지).
+        # 단어 단위 타이밍(<mm:ss.xx>)은 preview(Enhanced LRC)가 진실 공급원이므로
+        # lyrics_edit(평문 가사)가 아니라 preview.textChanged를 관찰한다.
+        self._mv_refresh_timer = QTimer(self)
+        self._mv_refresh_timer.setSingleShot(True)
+        self._mv_refresh_timer.setInterval(500)
+        self._mv_refresh_timer.timeout.connect(self._mv_refresh_scenes)
+        self.preview.textChanged.connect(lambda _: self._mv_schedule_refresh())
+        self.audio_edit.textChanged.connect(lambda _: self._mv_schedule_refresh())
+
         self.audio_workspace = QFrame(self)
         self.audio_workspace.setProperty("section", True)
         workspace_layout = QVBoxLayout(self.audio_workspace)
@@ -524,6 +569,7 @@ class MainWindow(QWidget):
         self.side_stack = QStackedWidget()
         self.side_stack.addWidget(self.vsplitter)
         self.side_stack.addWidget(self.settings_section)
+        self.side_stack.addWidget(self.export_section)
 
         self.side_menu = QFrame()
         self.side_menu.setObjectName("sideMenu")
@@ -533,7 +579,7 @@ class MainWindow(QWidget):
         side_layout.setContentsMargins(0, 0, 0, 0)
         side_layout.setSpacing(0)
         self.side_buttons = []
-        for index, text in enumerate(("Main", "오디오 파일 설정")):
+        for index, text in enumerate(("Main", "오디오 파일 설정", "MV 내보내기")):
             btn = QPushButton(text)
             btn.setObjectName("sideMenuButton")
             btn.setCheckable(True)
@@ -1161,6 +1207,175 @@ class MainWindow(QWidget):
     def _on_audio_track_load_failed(self, which, path):
         if which == 1:
             self._pending_preview_path = None
+
+    # ── MV 내보내기 오케스트레이션 (기획서 v2 §6.5) ─────────────────────
+
+    def _mv_schedule_refresh(self):
+        """LRC/오디오 변경을 500ms 디바운스로 묶어 미리보기 갱신을 예약한다."""
+        if hasattr(self, "_mv_refresh_timer"):
+            self._mv_refresh_timer.start()
+
+    def _mv_refresh_scenes(self):
+        """현재 LRC+오디오로 씬 파싱/피처 계산 후 미리보기 컨텍스트를 교체한다."""
+        audio_path = self.audio_edit.text().strip()
+        lrc = self.preview.toPlainText().strip()   # Enhanced LRC(단어 태그 포함)
+        preview_w = self.export_section.mv_preview
+        if not audio_path or not os.path.isfile(audio_path) or not lrc:
+            preview_w.set_render_context([], duration_s=0.0)
+            self.export_section.set_warnings([])
+            return
+        try:
+            duration_s = max(0.0, float(sf.info(audio_path).duration))
+        except Exception:
+            duration_s = 0.0
+        try:
+            scenes, warnings = parse_lrc_to_scenes(lrc, audio_duration_s=duration_s)
+        except Exception as e:
+            self.export_section.set_warnings([f"LRC 파싱 실패: {e}"])
+            return
+        features = None
+        try:
+            features = compute_features(audio_path, fps=30)
+        except Exception:
+            features = None   # 비트 카메라 없이 폴백(미리보기는 유지)
+        cover_img = None
+        cover_path = self.export_section.get_cover_path()
+        if cover_path and os.path.isfile(cover_path):
+            img = QImage(cover_path)
+            cover_img = img if not img.isNull() else None
+        preview_w.set_render_context(
+            scenes, features=features, cover_img=cover_img, duration_s=duration_s)
+        self.export_section.set_warnings(warnings)
+        self._mv_apply_opts()
+
+    def _mv_apply_opts(self):
+        """ExportSection 위젯 값 + 드래그 자막 좌표로 옵션 재조립 → 미리보기 반영."""
+        sub_x, sub_y = self.export_section.mv_preview.get_sub_position()
+        opts = self.export_section.build_compositor_opts(sub_x, sub_y)
+        self._mv_last_opts = opts
+        self.export_section.mv_preview.apply_opts(opts)
+
+    def _mv_settings_changed(self):
+        self._save_settings()
+        self._mv_apply_opts()
+
+    def _browse_cover_image(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "커버 이미지 선택", "", "이미지 (*.png *.jpg *.jpeg *.webp *.bmp)")
+        if path:
+            self.export_section.set_cover_path(path)
+            self._save_settings()
+            self._mv_refresh_scenes()
+
+    def _clear_cover_image(self):
+        self.export_section.set_cover_path("")
+        self._save_settings()
+        self._mv_refresh_scenes()
+
+    @staticmethod
+    def _unique_out_path(base: str) -> str:
+        """동일 이름 파일이 있으면 _1, _2... 접미사로 충돌을 피한다(YuE2 차용)."""
+        if not os.path.exists(base):
+            return base
+        stem, ext = os.path.splitext(base)
+        i = 1
+        while os.path.exists(f"{stem}_{i}{ext}"):
+            i += 1
+        return f"{stem}_{i}{ext}"
+
+    def on_export_clicked(self):
+        """MV 내보내기 원클릭: 검증 → 옵션 조립 → 저장 경로 → 워커 시작."""
+        audio_path = self.audio_edit.text().strip()
+        if not audio_path or not os.path.isfile(audio_path):
+            QMessageBox.warning(self, "MV 내보내기", "오디오 파일을 먼저 설정하세요.")
+            return
+        lrc = self.preview.toPlainText().strip()   # Enhanced LRC(단어 태그 포함)
+        if not lrc:
+            QMessageBox.warning(
+                self, "MV 내보내기",
+                "가사(LRC)가 비어 있습니다.\n타이밍 생성 후 다시 시도하세요.")
+            return
+        try:
+            duration_s = max(0.0, float(sf.info(audio_path).duration))
+        except Exception:
+            duration_s = 0.0
+        try:
+            scenes, warnings = parse_lrc_to_scenes(lrc, audio_duration_s=duration_s)
+        except Exception as e:
+            QMessageBox.critical(self, "MV 내보내기", f"LRC 파싱 실패:\n{e}")
+            return
+        if not scenes:
+            QMessageBox.warning(self, "MV 내보내기", "LRC에서 자막 라인을 찾지 못했습니다.")
+            return
+        self.export_section.set_warnings(warnings)
+
+        # 저장 경로 기본값: 오디오 폴더의 '<곡이름>_MV.mp4'
+        title = self.export_section.get_title() or os.path.splitext(
+            os.path.basename(audio_path))[0]
+        safe_stem = re.sub(r'[\\/:*?"<>|\r\n]', "_", sanitize_title(title)).strip() or "MV"
+        default_out = os.path.join(os.path.dirname(audio_path), f"{safe_stem}_MV.mp4")
+        out_path, _ = QFileDialog.getSaveFileName(
+            self, "MP4 저장", default_out, "MP4 파일 (*.mp4)")
+        if not out_path:
+            return
+        out_path = self._unique_out_path(out_path)
+
+        sub_x, sub_y = self.export_section.mv_preview.get_sub_position()
+        r_opts = self.export_section.build_compositor_opts(sub_x, sub_y)
+        features = None
+        try:
+            features = compute_features(audio_path, fps=r_opts.fps)
+        except Exception as e:
+            QMessageBox.warning(
+                self, "MV 내보내기",
+                f"오디오 피처 분석 실패 — 비트 카메라 없이 진행합니다:\n{e}")
+        export_opts = ExportOptions(
+            audio_path=audio_path, out_path=out_path, scenes=scenes,
+            features=features,
+            cover_path=self.export_section.get_cover_path() or None,
+            title=title, duration_s=duration_s,
+            **{f: getattr(r_opts, f) for f in (
+                "width", "height", "fps", "subs_on", "sub_x", "sub_y",
+                "font_size", "grain", "vignette", "palette_gradient",
+                "letterbox", "show_sections")},
+        )
+        self._export_worker = ExportWorker(export_opts, self)
+        self._export_worker.progress.connect(self.export_section.set_progress)
+        self._export_worker.finished.connect(self._on_export_finished)
+        self._export_worker.failed.connect(self._on_export_failed)
+        self.export_section.set_exporting(True)
+        self.export_section.set_progress(0, "내보내기 시작...")
+        self._export_worker.start()
+
+    def _on_export_cancel(self):
+        if hasattr(self, "_export_worker") and self._export_worker is not None:
+            self._export_worker.request_cancel()
+            self.export_section.set_progress(
+                self.export_section.progress_bar.value(), "취소 요청됨 — 정리 중...")
+
+    def _on_export_finished(self, payload):
+        self.export_section.set_exporting(False)
+        if payload.get("cancelled"):
+            self.export_section.set_progress(0, "취소됨 — 부분 파일은 삭제되었습니다.")
+            return
+        out_path = payload.get("out_path") or ""
+        frames = payload.get("frames_rendered", 0)
+        dur = payload.get("duration_s", 0.0)
+        box = QMessageBox(self)
+        box.setWindowTitle("MV 내보내기 완료")
+        box.setText(f"MP4 저장 완료:\n{out_path}\n\n렌더 {frames:,}프레임 / {dur:.1f}초")
+        btn_open = box.addButton("폴더 열기", QMessageBox.AcceptRole)
+        box.addButton(QMessageBox.Ok)
+        box.exec()
+        if box.clickedButton() is btn_open and out_path and os.path.isfile(out_path):
+            try:
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(out_path)])
+            except Exception:
+                pass
+
+    def _on_export_failed(self, message):
+        self.export_section.set_exporting(False)
+        QMessageBox.critical(self, "MV 내보내기 실패", message)
 
     def _on_integrated_position_changed(self, position_sec, total_sec):
         self._update_preview_lyric(position_sec, total_sec)
