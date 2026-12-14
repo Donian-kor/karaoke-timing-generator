@@ -64,12 +64,14 @@ class PreviewCanvas(QWidget):
             p.end()
             return
         # 비율 유지 패딩 렌더(WYSIWYG 왜곡 방지)
+        # drawImage(x, y, img)는 원본 크기로 그려지므로 대상 사각형을 반드시 지정해야 한다.
         fw, fh = self._frame.width(), self._frame.height()
         scale = min(self.width() / fw, self.height() / fh)
-        dw, dh = int(fw * scale), int(fh * scale)
+        dw, dh = max(1, int(fw * scale)), max(1, int(fh * scale))
         x = (self.width() - dw) // 2
         y = (self.height() - dh) // 2
-        p.drawImage(x, y, self._frame)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        p.drawImage(QRect(x, y, dw, dh), self._frame)
         p.end()
 
     def mousePressEvent(self, ev):

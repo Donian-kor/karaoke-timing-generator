@@ -62,6 +62,7 @@ from core.video_export import (
     build_ffmpeg_cmd,
     export_video,
 )
+from ui.mv_preview_widget import PreviewCanvas
 
 SECTIONED_LRC = "\n".join([
     "[Verse 1]",
@@ -480,6 +481,53 @@ class FfmpegCmdBuildTest(unittest.TestCase):
         self.assertEqual(sanitize_title("   "), "MV")
         long_title = sanitize_title("가" * 200, max_len=80)
         self.assertLessEqual(len(long_title), 80)
+
+
+class PreviewCanvasPaintTest(unittest.TestCase):
+    """미리보기 캔버스 스케일링·드래그 좌표 회귀 (2026-12-14 사용자 신고).
+
+    구버전은 drawImage(x, y, img)로 원본 크기로 그려, 창을 키우면 영상이
+    왼쪽 위에 작게 남고 드래그 판정 사각형과 어긋나 드래그가 동작하지 않았다.
+    """
+
+    def _quadrant_frame(self):
+        img = QImage(200, 100, QImage.Format_RGB888)
+        for y in range(100):
+            for x in range(200):
+                img.setPixelColor(x, y, QColor(
+                    255 if x >= 100 else 0, 255 if y >= 50 else 0, 0))
+        return img
+
+    def test_frame_scaled_to_fit_widget(self):
+        from PySide6.QtCore import Qt
+        canvas = PreviewCanvas()
+        canvas.set_frame(self._quadrant_frame())
+        canvas.resize(800, 800)
+        canvas.show()
+        _app.processEvents()
+        pix = canvas.grab().toImage().convertToFormat(QImage.Format_RGB888)
+        # 200x100 → 800x400, 세로 중앙 패딩 y=200~600
+        bottom_right = pix.pixelColor(700, 550)
+        self.assertEqual((bottom_right.red(), bottom_right.green()), (255, 255))
+        top_left = pix.pixelColor(100, 250)
+        self.assertEqual((top_left.red(), top_left.green()), (0, 0))
+        padding = pix.pixelColor(700, 100)   # 콘텐츠 위 패딩 영역은 배경색
+        self.assertEqual((padding.red(), padding.green(), padding.blue()), (0x0F, 0x17, 0x2A))
+
+    def test_mouse_ratio_matches_painted_rect(self):
+        from PySide6.QtCore import Qt, QPointF
+        from PySide6.QtGui import QMouseEvent
+        canvas = PreviewCanvas()
+        canvas.set_frame(self._quadrant_frame())
+        canvas.resize(800, 800)
+        seen = {}
+        canvas.on_press = lambda rx, ry: seen.update(rx=rx, ry=ry)
+        ev = QMouseEvent(QMouseEvent.Type.MouseButtonPress, QPointF(600, 500),
+                         Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+        canvas.mousePressEvent(ev)
+        # 콘텐츠 사각형 (0,200,800,400) 기준 (600,500) → (0.75, 0.75)
+        self.assertAlmostEqual(seen["rx"], 0.75, places=6)
+        self.assertAlmostEqual(seen["ry"], 0.75, places=6)
 
 
 class IntegrationExportTest(unittest.TestCase):
