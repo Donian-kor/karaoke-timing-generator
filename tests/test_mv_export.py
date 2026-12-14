@@ -62,7 +62,11 @@ from core.video_export import (
     build_ffmpeg_cmd,
     export_video,
 )
-from ui.mv_preview_widget import PreviewCanvas
+from ui.mv_preview_widget import (
+    PREVIEW_MAX_SHORT_SIDE,
+    MvPreviewWidget,
+    PreviewCanvas,
+)
 
 SECTIONED_LRC = "\n".join([
     "[Verse 1]",
@@ -528,6 +532,50 @@ class PreviewCanvasPaintTest(unittest.TestCase):
         # 콘텐츠 사각형 (0,200,800,400) 기준 (600,500) → (0.75, 0.75)
         self.assertAlmostEqual(seen["rx"], 0.75, places=6)
         self.assertAlmostEqual(seen["ry"], 0.75, places=6)
+
+
+class MvPreviewWidgetDynamicTest(unittest.TestCase):
+    """미리보기 동적 해상도 + 드래그 (2026-12-14 사용자 신고 후속).
+
+    고정 480 프레임 확대 시 해상도가 깨져 보였고, 캔버스 크기에 맞는
+    렌더 해상도로 추종해야 한다.
+    """
+
+    def _make_widget(self):
+        from PySide6.QtTest import QTest
+        scenes, _ = parse_lrc_to_scenes(SECTIONED_LRC, audio_duration_s=30.0)
+        w = MvPreviewWidget()
+        w.resize(1400, 900)
+        w.show()
+        _app.processEvents()
+        w.set_render_context(scenes, duration_s=30.0)
+        QTest.qWait(350)   # 리사이즈 디바운스(200ms) 경과 후 재렌더
+        _app.processEvents()
+        return w
+
+    def test_frame_tracks_canvas_size(self):
+        w = self._make_widget()
+        frame = w.canvas._frame
+        self.assertIsNotNone(frame)
+        # 1400x900 캔버스(16:9 콘텐츠 짧은 변 ≒ 780) → 상한 720 적용 (1280x720)
+        self.assertGreaterEqual(frame.width(), 1000)
+        self.assertGreaterEqual(frame.height(), 600)
+        self.assertLessEqual(min(frame.width(), frame.height()), PREVIEW_MAX_SHORT_SIDE)
+
+    def test_drag_moves_subtitle(self):
+        from PySide6.QtCore import Qt, QPoint
+        from PySide6.QtTest import QTest
+        w = self._make_widget()
+        rect = w.canvas._content_rect()
+        _, sub_y = w.get_sub_position()
+        sx = rect.x() + int(rect.width() * 0.5)
+        sy = rect.y() + int(rect.height() * sub_y / 100.0)
+        ty = rect.y() + int(rect.height() * 0.50)
+        QTest.mousePress(w.canvas, Qt.LeftButton, Qt.NoModifier, QPoint(sx, sy))
+        QTest.mouseMove(w.canvas, QPoint(sx, ty))
+        QTest.mouseRelease(w.canvas, Qt.LeftButton, Qt.NoModifier, QPoint(sx, ty))
+        _sx, new_y = w.get_sub_position()
+        self.assertAlmostEqual(new_y, 50.0, delta=1.0)
 
 
 class IntegrationExportTest(unittest.TestCase):

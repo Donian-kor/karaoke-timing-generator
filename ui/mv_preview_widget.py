@@ -7,7 +7,7 @@
 스크럽 바는 PlaybackEngine.seek와 양방향 동기화된다.
 """
 
-from PySide6.QtCore import QRect, Qt, Signal
+from PySide6.QtCore import QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QFont
 from PySide6.QtWidgets import (
     QHBoxLayout, QLabel, QSlider, QVBoxLayout, QWidget,
@@ -15,8 +15,12 @@ from PySide6.QtWidgets import (
 
 from core.mv_compositor import CompositorOpts, MvRenderer
 
-# 미리보기 렌더 짧은 변(내보내기 해상도와 무관하게 고정 — NFR-8 동일 컴포지터)
-PREVIEW_SHORT_SIDE = 480
+# 미리보기 렌더 짧은 변: 캔버스 표시 크기에 동적으로 맞춘다(상한 720).
+# 고정 저해상도 프레임을 크게 늘리면 깨져 보이므로 표시 크기에 추종시킨다.
+PREVIEW_MIN_SHORT_SIDE = 360
+PREVIEW_MAX_SHORT_SIDE = 720
+PREVIEW_SHORT_SIDE = 480   # 초기값(첫 리사이즈 전)
+RESIZE_DEBOUNCE_MS = 200
 
 # 자막 드래그 히트 밴드: 기준선 Y ± 이 비율(캔버스 높이 대비 %)
 DRAG_BAND_RATIO = 7.0
@@ -40,8 +44,14 @@ class PreviewCanvas(QWidget):
         self.on_press = None        # (x_ratio, y_ratio) 0~1
         self.on_move = None
         self.on_release = None
+        self.on_resize = None       # (w, h) 위젯 크기 변경 통지
         self.setMinimumHeight(180)
         self.setCursor(Qt.CrossCursor)
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if self.on_resize:
+            self.on_resize(self.width(), self.height())
 
     def set_frame(self, img):
         self._frame = img
@@ -119,6 +129,12 @@ class MvPreviewWidget(QWidget):
         self._dragging = False
         self._slider_syncing = False
         self._engine = None   # attach_engine으로 주입된 PlaybackEngine
+        self._preview_short_side = PREVIEW_SHORT_SIDE
+        self._pending_short_side = None
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.setInterval(RESIZE_DEBOUNCE_MS)
+        self._resize_timer.timeout.connect(self._apply_pending_short_side)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -128,6 +144,7 @@ class MvPreviewWidget(QWidget):
         self.canvas.on_press = self._on_canvas_press
         self.canvas.on_move = self._on_canvas_move
         self.canvas.on_release = self._on_canvas_release
+        self.canvas.on_resize = self._on_canvas_resized
         layout.addWidget(self.canvas, 1)
 
         hint_row = QHBoxLayout()
@@ -191,12 +208,42 @@ class MvPreviewWidget(QWidget):
         self._engine = engine
 
     # ---------- 내부 ----------
+    def _desired_short_side(self, canvas_w: int, canvas_h: int) -> int:
+        """캔버스 표시 크기에 맞는 미리보기 렌더 짧은 변(디바이스 픽셀, 클램프)."""
+        ow = max(1, self._opts.width)
+        oh = max(1, self._opts.height)
+        aspect = ow / oh
+        content_w = min(float(canvas_w), float(canvas_h) * aspect)
+        content_h = content_w / aspect
+        short_disp = min(content_w, content_h) * float(self.canvas.devicePixelRatioF())
+        return max(PREVIEW_MIN_SHORT_SIDE,
+                   min(PREVIEW_MAX_SHORT_SIDE, int(round(short_disp))))
+
+    def _on_canvas_resized(self, w: int, h: int):
+        desired = self._desired_short_side(w, h)
+        # 현재 값과 비슷하면 재렌더 생략(드래그 중 연속 리사이즈 폭주 방지)
+        if abs(desired - self._preview_short_side) <= max(8, self._preview_short_side * 0.08):
+            return
+        self._pending_short_side = desired
+        self._resize_timer.start()
+
+    def _apply_pending_short_side(self):
+        desired = self._pending_short_side
+        self._pending_short_side = None
+        if desired is None or desired == self._preview_short_side:
+            return
+        self._preview_short_side = desired
+        self._rebuild_renderer()
+
     def _rebuild_renderer(self):
-        w = PREVIEW_SHORT_SIDE
-        h = int(round(w * self._opts.height / max(1, self._opts.width)))
-        if h > PREVIEW_SHORT_SIDE:
-            h = PREVIEW_SHORT_SIDE
-            w = int(round(h * self._opts.width / max(1, self._opts.height)))
+        ow = max(1, self._opts.width)
+        oh = max(1, self._opts.height)
+        short = max(2, self._preview_short_side)
+        if ow >= oh:
+            w, h = int(round(short * ow / oh)), short
+        else:
+            w, h = short, int(round(short * oh / ow))
+        w, h = max(2, w // 2 * 2), max(2, h // 2 * 2)   # 짝수 치수 유지
         preview_opts = CompositorOpts(
             width=max(2, w), height=max(2, h), fps=self._opts.fps,
             subs_on=self._opts.subs_on, sub_x=self._opts.sub_x, sub_y=self._opts.sub_y,
