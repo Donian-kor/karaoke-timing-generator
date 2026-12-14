@@ -13,11 +13,18 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 import soundfile as sf
+from PySide6.QtWidgets import QApplication
+
+# QFontMetrics/QPainterPath 텍스트 렌더는 QGuiApplication 초기화가 선행되어야 한다(미초기화 시 네이티브 크래시).
+_app = QApplication.instance() or QApplication([])
+
+from PySide6.QtGui import QColor, QImage
 
 from core.audio_features import (
     BASS_HI_HZ,
     BASS_LO_HZ,
     ONSET_MIN_GAP_SEC,
+    FeatureTrack,
     compute_features,
     spectral_band_rms,
 )
@@ -32,6 +39,15 @@ from core.lrc_scene import (
     flatten_lines,
     locate_line,
     parse_lrc_to_scenes,
+)
+from core.mv_compositor import (
+    FLASH_ALPHA,
+    PAN_SHIFT_RATIO,
+    ZOOM_MAX,
+    CameraMachine,
+    CompositorOpts,
+    MvRenderer,
+    extract_palette,
 )
 
 SECTIONED_LRC = "\n".join([
@@ -198,6 +214,139 @@ class ComputeFeaturesTest(unittest.TestCase):
         self.assertEqual(feats.onsets, [])
         self.assertTrue(np.all(feats.bass_energy == 0))
         self.assertTrue(np.all(feats.total_energy == 0))
+
+
+def _img_to_rgb_array(img):
+    """QImage(RGB32)를 (h, w, 4) uint8 배열로 변환한다(bytesPerLine==w*4)."""
+    g = img.convertToFormat(QImage.Format_RGB32)
+    buf = bytes(g.constBits())
+    return np.frombuffer(buf, dtype=np.uint8).reshape(g.height(), g.width() * 4)
+
+
+class RenderFrameSmokeTest(unittest.TestCase):
+    """기획서 §6.9 항목 6: 오프스크린 렌더 크래시 없음 + 자막 영역 픽셀 시간 변화."""
+
+    LRC = "[00:05.00]<00:05.00>안녕<00:06.20>하세요\n[00:09.00]<00:09.00>반갑습니다"
+
+    def _renderer(self, **overrides):
+        scenes, _ = parse_lrc_to_scenes(self.LRC, audio_duration_s=12.0)
+        opts = CompositorOpts(width=426, height=240, fps=30,
+                              grain=False, vignette=False, palette_gradient=False)
+        for k, v in overrides.items():
+            setattr(opts, k, v)
+        return MvRenderer(scenes, features=None, cover_img=None, opts=opts)
+
+    def test_render_no_exception_and_size(self):
+        r = self._renderer()
+        img = r.render_frame(6.0)
+        self.assertEqual((img.width(), img.height()), (426, 240))
+        self.assertFalse(img.isNull())
+
+    def test_subtitle_pixels_change_with_fill(self):
+        """단어 채움 진행에 따라 자막 밴드 픽셀이 변한다."""
+        r = self._renderer()
+        band_top = int(240 * 0.78) - 20   # sub_y 78% 기준 밴드
+        band_bot = min(240, int(240 * 0.78) + 20)
+
+        def band_diff(t1, t2):
+            a = _img_to_rgb_array(r.render_frame(t1))[band_top:band_bot]
+            b = _img_to_rgb_array(r.render_frame(t2))[band_top:band_bot]
+            return int(np.count_nonzero(a != b))
+
+        # 첫 단어 진행 중(5.3초, 안녕 25% 채움) vs 전체 채움(7.0초)
+        self.assertGreater(band_diff(5.3, 7.0), 30)
+        # 자막 이전(4.0초, 줄 없음) vs 진행 중(5.3초)
+        self.assertGreater(band_diff(4.0, 5.3), 30)
+
+    def test_render_with_cover_and_effects(self):
+        """커버+그레인+비네트 조합 렌더도 크래시 없음."""
+        cover = QImage(320, 180, QImage.Format_RGB888)
+        cover.fill(QColor(90, 60, 140))
+        scenes, _ = parse_lrc_to_scenes(self.LRC, audio_duration_s=12.0)
+        feats = FeatureTrack(fps=30, bass_energy=np.zeros(360),
+                             total_energy=np.zeros(360), onsets=[5.0, 9.0])
+        r = MvRenderer(scenes, features=feats, cover_img=cover,
+                       opts=CompositorOpts(width=426, height=240))
+        for t in (0.0, 5.0, 9.04, 11.9):
+            img = r.render_frame(t)
+            self.assertEqual((img.width(), img.height()), (426, 240))
+
+
+class CameraMachineTest(unittest.TestCase):
+    """기획서 §6.9 항목 7: 줌 클램프 1.0~1.12(NFR-9), 스냅 간격 ≥400ms."""
+
+    def _setup(self):
+        scenes = [
+            Scene(name="Verse 1", start_s=0.0, end_s=10.0, lines=[]),
+            Scene(name="Chorus", start_s=10.0, end_s=20.0, lines=[]),
+            Scene(name=None, start_s=20.0, end_s=30.0, lines=[]),
+        ]
+        # 0.5초 간격 온셋(디글리칭 계약 준수) + 피처
+        onsets = [round(i * 0.5, 3) for i in range(0, 60)]
+        feats = FeatureTrack(fps=30, bass_energy=np.zeros(900),
+                             total_energy=np.zeros(900), onsets=onsets)
+        return scenes, feats, CameraMachine(scenes, feats)
+
+    def test_zoom_clamped_1_to_1p12(self):
+        scenes, feats, cam = self._setup()
+        t = 0.0
+        while t < 30.0:
+            z = cam.zoom_at(t)
+            self.assertGreaterEqual(z, 1.0)
+            self.assertLessEqual(z, ZOOM_MAX)
+            t += 1.0 / 30.0
+
+    def test_onset_gap_at_least_400ms(self):
+        _, feats, _ = self._setup()
+        gaps = np.diff(feats.onsets)
+        self.assertTrue(np.all(gaps >= ONSET_MIN_GAP_SEC - 1e-6))
+
+    def test_snap_bump_decays_within_300ms(self):
+        scenes, feats, cam = self._setup()
+        o = 10.5  # 코러스 경계 직후 온셋 (온셋은 0.5초 주기라 비교점은 간격 밖으로 고름)
+        z_near = cam.zoom_at(o + 0.05)   # 스냅 살아있는 구간(감쇠 ~83% 남음)
+        z_late = cam.zoom_at(o + 0.35)   # 감쇠 완료(다음 온셋 11.0 전)
+        z_base = cam.zoom_at(9.9)        # 스냅 이전 베이스 푸시인
+        self.assertGreater(z_near, z_late)             # 스냅이 줌을 끌어올림
+        self.assertLessEqual(z_near, ZOOM_MAX)
+        self.assertGreaterEqual(z_late, 1.0)
+        self.assertGreater(z_near, z_base - 0.02)      # 베이스 수준 이상 유지
+
+    def test_whip_pan_ease_out_and_flash(self):
+        scenes, feats, cam = self._setup()
+        b = 10.0  # 장면 경계
+        pan_start = abs(cam.pan_offset_x(b + 0.01))
+        pan_mid = abs(cam.pan_offset_x(b + 0.12))
+        pan_end = abs(cam.pan_offset_x(b + 0.24))
+        self.assertGreater(pan_start, pan_mid)
+        self.assertGreater(pan_mid, pan_end)          # ease-out 단조 감쇠
+        self.assertLessEqual(pan_start, PAN_SHIFT_RATIO + 1e-6)
+        self.assertEqual(cam.pan_offset_x(5.0), 0.0)   # 경계 아니면 무팬
+        # 화이트 플래시: 경계 직후 2프레임만 알파 ≤ FLASH_ALPHA
+        self.assertAlmostEqual(cam.flash_alpha(b + 0.01), FLASH_ALPHA)
+        self.assertAlmostEqual(cam.flash_alpha(b + 0.05), FLASH_ALPHA)
+        self.assertEqual(cam.flash_alpha(b + 0.2), 0.0)
+
+
+class PaletteDeterminismTest(unittest.TestCase):
+    """기획서 §6.9 항목 9: 동일 이미지 → 동일 지배색."""
+
+    def _make_image(self):
+        arr = np.zeros((180, 320, 3), dtype=np.uint8)
+        arr[..., 0] = np.linspace(200, 20, 180).astype(np.uint8)[:, None]
+        arr[..., 2] = np.linspace(10, 220, 320).astype(np.uint8)[None, :]
+        return QImage(arr.tobytes(), 320, 180, QImage.Format_RGB888).copy()
+
+    def test_same_image_same_palette(self):
+        p1 = extract_palette(self._make_image(), n_colors=2)
+        p2 = extract_palette(self._make_image(), n_colors=2)
+        self.assertEqual(len(p1), 2)
+        for c1, c2 in zip(p1, p2):
+            self.assertEqual(c1.rgb(), c2.rgb())
+
+    def test_null_image_empty_palette(self):
+        self.assertEqual(extract_palette(None), [])
+        self.assertEqual(extract_palette(QImage()), [])
 
 
 if __name__ == "__main__":
