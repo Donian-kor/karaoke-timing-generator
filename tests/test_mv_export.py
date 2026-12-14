@@ -5,7 +5,10 @@
 헤드리스 렌더링 테스트는 QT_QPA_PLATFORM=offscreen을 사용한다.
 """
 
+import json
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -49,7 +52,12 @@ from core.mv_compositor import (
     MvRenderer,
     extract_palette,
 )
-from core.video_export import ExportOptions, build_ffmpeg_cmd
+from core.video_export import (
+    ExportOptions,
+    _find_ffmpeg,
+    build_ffmpeg_cmd,
+    export_video,
+)
 
 SECTIONED_LRC = "\n".join([
     "[Verse 1]",
@@ -399,6 +407,108 @@ class FfmpegCmdBuildTest(unittest.TestCase):
         self.assertEqual(sanitize_title("   "), "MV")
         long_title = sanitize_title("가" * 200, max_len=80)
         self.assertLessEqual(len(long_title), 80)
+
+
+class IntegrationExportTest(unittest.TestCase):
+    """합성 오디오+커버로 실제 ffmpeg 인코딩까지 검증(기획서 §6.9 항목 10)."""
+
+    DURATION_S = 6.0
+
+    def _make_assets(self, tmpdir):
+        """킥 패턴 WAV(온셋 감지용)와 커버 PNG를 생성한다."""
+        sr = 44100
+        n = int(sr * self.DURATION_S)
+        t = np.arange(n) / sr
+        sig = 0.05 * np.sin(2 * np.pi * 220 * t)          # 깔맞춤 톤
+        for kick_t in np.arange(0.5, self.DURATION_S, 0.5):  # 0.5초 주기 킥 → 온셋
+            m = (t >= kick_t) & (t < kick_t + 0.08)
+            sig[m] += 0.9 * np.sin(2 * np.pi * 55 * t[m]) * np.exp(-(t[m] - kick_t) * 30)
+        wav_path = os.path.join(tmpdir, "통합테스트_사운드.wav")
+        sf.write(wav_path, sig.astype(np.float32), sr)
+        cover = QImage(240, 240, QImage.Format_RGB32)
+        cover.fill(QColor("#7c3aed"))
+        cover_path = os.path.join(tmpdir, "커버.png")
+        self.assertTrue(cover.save(cover_path))
+        return wav_path, cover_path
+
+    def _lrc(self):
+        return ("[Verse]\n"
+                "[00:01.00]<00:01.00>통합<00:02.50>테스트\n"
+                "[00:04.00]<00:04.00>완료")
+
+    def test_full_export_ffprobe_verified(self):
+        try:
+            ffmpeg = _find_ffmpeg()
+        except Exception:
+            self.skipTest("ffmpeg 없음 — 통합 인코딩 스킵")
+        with tempfile.TemporaryDirectory(prefix="mv_it_") as tmpdir:
+            wav_path, cover_path = self._make_assets(tmpdir)
+            scenes, warnings = parse_lrc_to_scenes(self._lrc(), audio_duration_s=self.DURATION_S)
+            self.assertTrue(scenes)
+            features = compute_features(wav_path, fps=30)
+            out_path = os.path.join(tmpdir, "MV 출력.mp4")   # 한글 경로 안전성 검증
+            opts = ExportOptions(
+                audio_path=wav_path, out_path=out_path, scenes=scenes,
+                features=features, cover_path=cover_path, title='통합"테스트',
+                width=640, height=360, fps=30, duration_s=self.DURATION_S,
+                grain=True, vignette=True, palette_gradient=True,
+            )
+            result = export_video(opts)
+            self.assertTrue(result.success, result.error)
+            self.assertFalse(result.cancelled)
+            self.assertTrue(os.path.isfile(out_path))
+            self.assertGreater(os.path.getsize(out_path), 10_000)
+            self.assertEqual(result.frames_rendered, int(round(self.DURATION_S * 30)))
+
+            ffprobe = os.path.join(os.path.dirname(ffmpeg),
+                                   "ffprobe.exe" if os.name == "nt" else "ffprobe")
+            if not os.path.isfile(ffprobe):
+                ffprobe = shutil.which("ffprobe")
+            if not ffprobe:
+                return  # 인코딩 성공까지만 검증
+            probe = subprocess.run(
+                [ffprobe, "-v", "error", "-print_format", "json",
+                 "-show_format", "-show_streams", out_path],
+                capture_output=True, text=True, check=True)
+            info = json.loads(probe.stdout)
+            streams = info.get("streams", [])
+            v = next((s for s in streams if s.get("codec_type") == "video"), None)
+            a = next((s for s in streams if s.get("codec_type") == "audio"), None)
+            self.assertIsNotNone(v, "비디오 스트림 없음")
+            self.assertIsNotNone(a, "오디오 스트림 없음")
+            self.assertEqual(v["codec_name"], "h264")
+            self.assertEqual(a["codec_name"], "aac")
+            self.assertEqual(int(v["width"]), 640)
+            self.assertEqual(int(v["height"]), 360)
+            dur = float(info["format"]["duration"])
+            self.assertGreaterEqual(dur, self.DURATION_S - 0.5)
+            self.assertLessEqual(dur, self.DURATION_S + 0.5)
+
+    def test_cancel_deletes_partial_file(self):
+        try:
+            _find_ffmpeg()
+        except Exception:
+            self.skipTest("ffmpeg 없음 — 취소 검증 스킵")
+        with tempfile.TemporaryDirectory(prefix="mv_cancel_") as tmpdir:
+            wav_path, cover_path = self._make_assets(tmpdir)
+            scenes, _ = parse_lrc_to_scenes(self._lrc(), audio_duration_s=self.DURATION_S)
+            out_path = os.path.join(tmpdir, "취소출력.mp4")
+            opts = ExportOptions(
+                audio_path=wav_path, out_path=out_path, scenes=scenes,
+                features=None, cover_path=cover_path, title="취소",
+                width=320, height=180, fps=30, duration_s=self.DURATION_S,
+            )
+            counter = {"n": 0}
+
+            def should_cancel():
+                counter["n"] += 1
+                return counter["n"] > 30   # 30프레임 이후 취소
+
+            result = export_video(opts, should_cancel=should_cancel)
+            self.assertFalse(result.success)
+            self.assertTrue(result.cancelled)
+            self.assertLessEqual(counter["n"], 32)          # 즉시 중단됐어야 함
+            self.assertFalse(os.path.exists(out_path), "부분 파일 잔여(NFR-3 위반)")
 
 
 if __name__ == "__main__":
