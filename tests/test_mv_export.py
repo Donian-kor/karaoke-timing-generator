@@ -49,10 +49,16 @@ from core.mv_compositor import (
     DRIFT_RATIO,
     FLASH_ALPHA,
     LETTERBOX_MAX_BAR_RATIO,
+    PAN_ATTACK_SEC,
+    PAN_DURATION_SEC,
     PAN_SHIFT_RATIO,
+    SNAP_ATTACK_SEC,
+    SNAP_BUMP,
+    ZOOM_DEFAULT,
     ZOOM_MAX,
     CameraMachine,
     CompositorOpts,
+    EffectSettings,
     MvRenderer,
     extract_palette,
     split_two_lines,
@@ -63,8 +69,12 @@ from core.video_export import (
     build_ffmpeg_cmd,
     export_video,
 )
+from PySide6.QtCore import QObject, Signal
 from ui.mv_preview_widget import (
     PREVIEW_MAX_SHORT_SIDE,
+    PREVIEW_MIN_SHORT_SIDE,
+    SCRUB_CALM_MS,
+    SCRUB_RENDER_COALESCE_MS,
     MvPreviewWidget,
     PreviewCanvas,
 )
@@ -346,6 +356,31 @@ class RenderFrameSmokeTest(unittest.TestCase):
             img = r.render_frame(t)
             self.assertEqual((img.width(), img.height()), (426, 240))
 
+    def test_cover_base_stays_sharp(self):
+        """원본 커버가 저해상도 타일로 뭉개지면 안 된다(2026-12-14 픽셀 깨짐 신고).
+
+        구버전은 커버를 w//8 다운스케일→업스케일한 블러를 메인으로 써서
+        고화질 원본(예: 2216x1080)이 통째로 번져 보였다. 선명 베이스는
+        줄무늬 경계에서 큰 인접 픽셀 차이를 유지해야 한다.
+        """
+        from PySide6.QtGui import QPainter
+        # 커버 치수를 베이스(캔버스×1.30)와 동일하게 → 스케일 1:1, 업스케일 뭉개짐 제거
+        cover = QImage(1248, 702, QImage.Format_RGB32)
+        cp = QPainter(cover)
+        for i in range(0, 1248, 120):
+            cp.fillRect(i, 0, 60, 702, QColor("#ff0000"))
+            cp.fillRect(i + 60, 0, 60, 702, QColor("#ffffff"))
+        cp.end()
+        scenes, _ = parse_lrc_to_scenes(SECTIONED_LRC, audio_duration_s=30.0)
+        opts = CompositorOpts(width=960, height=540, fps=30, subs_on=False,
+                              grain=False, vignette=False, palette_gradient=False)
+        r = MvRenderer(scenes, features=None, cover_img=cover, opts=opts)
+        img = r.render_frame(5.5)   # 장면 초기: 줌≈1.0(1:1 블릿 구간)
+        row = [QColor(img.pixel(x, img.height() // 2)).lightness()
+               for x in range(img.width())]
+        max_step = max(abs(row[i + 1] - row[i]) for i in range(len(row) - 1))
+        self.assertGreater(max_step, 40)    # 구버전 블러 업스케일: 10 이하
+
 
 class CameraMachineTest(unittest.TestCase):
     """기획서 §6.9 항목 7: 줌 클램프 1.0~1.12(NFR-9), 스냅 간격 ≥400ms."""
@@ -578,6 +613,14 @@ class MvPreviewWidgetDynamicTest(unittest.TestCase):
         short_frame = min(frame.width(), frame.height())
         self.assertLessEqual(abs(short_frame - desired), 2)   # 짝수 치수 보정분
 
+    def test_diag_overlay_shows_render_dims_and_scale(self):
+        """우상단 진단: 렌더 치수·배율이 표시돼야 흐림 원인(업스케일 여부)을 즉시 구분 가능."""
+        w = self._make_widget()
+        diag = w.canvas._diag
+        self.assertIsNotNone(diag)
+        self.assertIn("렌더", diag)
+        self.assertIn("배율", diag)
+
     def test_drag_moves_subtitle(self):
         from PySide6.QtCore import Qt, QPoint
         from PySide6.QtTest import QTest
@@ -592,6 +635,590 @@ class MvPreviewWidgetDynamicTest(unittest.TestCase):
         QTest.mouseRelease(w.canvas, Qt.LeftButton, Qt.NoModifier, QPoint(sx, ty))
         _sx, new_y = w.get_sub_position()
         self.assertAlmostEqual(new_y, 50.0, delta=1.0)
+
+
+class ResolutionPresetTest(unittest.TestCase):
+    """정확 크기 해상도 프리셋 + 직접 입력 (2026-12-14 요청).
+
+    짧은 변 사다리만 있으면 1024x1024처럼 정확한 치수를 고를 수 없었다.
+    콤보에는 화면비별 환산된 정확한 WxH가 표시되고, 직접 입력 모드는
+    설정 저장/복원을 왕복해야 한다.
+    """
+
+    def _section(self):
+        from ui.export_section import ExportSection
+        s = ExportSection()
+        s.resize(1280, 800)
+        s.show()
+        _app.processEvents()
+        return s
+
+    def test_dims_for_aspect_exact_pairs(self):
+        from ui.export_section import dims_for_aspect
+        self.assertEqual(dims_for_aspect("16:9", 1080), (1920, 1080))
+        self.assertEqual(dims_for_aspect("16:9", 720), (1280, 720))
+        self.assertEqual(dims_for_aspect("1:1", 1024), (1024, 1024))
+        self.assertEqual(dims_for_aspect("9:16", 1080), (1080, 1920))
+        self.assertEqual(dims_for_aspect("4:5", 1080), (1080, 1350))
+
+    def test_combo_default_1080_shows_exact_dims(self):
+        s = self._section()
+        self.assertEqual(s.resolution_combo.currentData(), 1080)
+        self.assertEqual(s.resolution_combo.currentText(), "1920x1080")
+        labels = [s.resolution_combo.itemText(i)
+                  for i in range(s.resolution_combo.count())]
+        self.assertIn("직접 입력", labels)
+
+    def test_aspect_switch_preserves_tier_and_relables(self):
+        s = self._section()
+        idx = s.resolution_combo.findData(1024)
+        self.assertGreaterEqual(idx, 0)
+        s.resolution_combo.setCurrentIndex(idx)
+        s.aspect_combo.setCurrentText("1:1")
+        self.assertEqual(s.resolution_combo.currentData(), 1024)   # 런 보존
+        self.assertEqual(s.resolution_combo.currentText(), "1024x1024")
+        opts = s.build_compositor_opts(50.0, 78.0)
+        self.assertEqual((opts.width, opts.height), (1024, 1024))
+
+    def test_custom_mode_exact_and_odd_evenized(self):
+        from ui.export_section import CUSTOM_RESOLUTION
+        s = self._section()
+        s.resolution_combo.setCurrentIndex(s.resolution_combo.findData(CUSTOM_RESOLUTION))
+        self.assertTrue(s.custom_w_spin.isVisible())              # CUSTOM 선택 시 표시
+        s.custom_w_spin.setValue(1024)
+        s.custom_h_spin.setValue(1081)                            # 홀수 → 짝수 내림
+        opts = s.build_compositor_opts(50.0, 78.0)
+        self.assertEqual((opts.width, opts.height), (1024, 1080))
+
+    def test_settings_roundtrip_custom_mode(self):
+        from ui.export_section import CUSTOM_RESOLUTION
+        s = self._section()
+        s.resolution_combo.setCurrentIndex(s.resolution_combo.findData(CUSTOM_RESOLUTION))
+        s.custom_w_spin.setValue(1920)
+        s.custom_h_spin.setValue(1080)
+        data = s.collect_settings()
+        self.assertEqual(data["res_mode"], "custom")
+        self.assertIsNone(data["short_side"])
+        s2 = self._section()
+        s2.load_settings(data)
+        self.assertEqual(s2.resolution_combo.currentData(), CUSTOM_RESOLUTION)
+        opts = s2.build_compositor_opts(50.0, 78.0)
+        self.assertEqual((opts.width, opts.height), (1920, 1080))
+
+    def test_legacy_short_side_settings_still_work(self):
+        """구 설정(short_side만 있음)도 프리셋 경로로 복원되어야 한다."""
+        s = self._section()
+        s.load_settings({"aspect": "16:9", "short_side": 720})
+        self.assertEqual(s.resolution_combo.currentData(), 720)
+        opts = s.build_compositor_opts(50.0, 78.0)
+        self.assertEqual((opts.width, opts.height), (1280, 720))
+
+
+class AdaptiveGuardHysteresisTest(unittest.TestCase):
+    """적응형 해상도 가드 히스테리시스 (2026-12-14 흐림 신고 후속).
+
+    구버전은 예산 초과 단일 프레임에 즉시 ×0.7 강하해 컨텍스트 주입마다
+    최소 해상도까지 연쇄 강하·고착시켰다. 연속 3프레임 초과 시에만 강하,
+    연속 10프레임 예산 미만이면 캔버스 기대값으로 복구해야 한다.
+    """
+
+    def test_no_shrink_before_streak_reached(self):
+        from ui.mv_preview_widget import ADAPTIVE_SHRINK_STREAK, PREVIEW_MIN_SHORT_SIDE
+        w = MvPreviewWidget()
+        w._preview_short_side = 1080
+        for _ in range(ADAPTIVE_SHRINK_STREAK - 1):   # 2프레임: 아직 강하 금지
+            w._last_render_ms = 60.0
+            w._adapt_resolution()
+        self.assertEqual(w._preview_short_side, 1080)
+        w._last_render_ms = 60.0                     # 3프레임 → 강하
+        w._adapt_resolution()
+        self.assertLess(w._preview_short_side, 1080)
+        self.assertGreaterEqual(w._preview_short_side, PREVIEW_MIN_SHORT_SIDE)
+
+    def test_no_restore_to_proven_slow_level(self):
+        """네이티브에서 느림이 증명되면 자동 복귀 금지, 캔버스가 1.15배 커질 때만 복구."""
+        scenes, _ = parse_lrc_to_scenes(SECTIONED_LRC, audio_duration_s=30.0)
+        w = MvPreviewWidget()
+        w.resize(1400, 900)
+        w.show()
+        _app.processEvents()
+        w.set_render_context(scenes, duration_s=30.0)
+        native = w._preview_short_side
+        self.assertGreater(native, PREVIEW_MIN_SHORT_SIDE * 1.5)
+        for _ in range(3):                       # 연속 지연 → 강하 + 레벨 기록
+            w._last_render_ms = 60.0
+            w._adapt_resolution()
+        shrunk = w._preview_short_side
+        self.assertLess(shrunk, native)
+        for _ in range(12):                      # 빠른 프레임: 네이티브로 복귀하면 안 됨
+            w._last_render_ms = 8.0
+            w._adapt_resolution()
+        self.assertEqual(w._preview_short_side, shrunk)
+        from PySide6.QtTest import QTest
+        w.resize(2200, 1400)                     # 캔버스 확장 → 기대값이 상한 초과
+        QTest.qWait(300)                         # 디바운스(200ms) 경과
+        _app.processEvents()
+        self.assertGreater(w._preview_short_side, shrunk)
+
+    def test_restore_after_fast_streak(self):
+        from ui.mv_preview_widget import (ADAPTIVE_FRAME_BUDGET_MS,
+                                          ADAPTIVE_RESTORE_STREAK)
+        scenes, _ = parse_lrc_to_scenes(SECTIONED_LRC, audio_duration_s=30.0)
+        w = MvPreviewWidget()
+        w.resize(1400, 900)
+        w.show()
+        _app.processEvents()
+        w.set_render_context(scenes, duration_s=30.0)
+        desired = w._desired_short_side(w.canvas.width(), w.canvas.height())
+        self.assertGreater(desired, 360)
+        w._preview_short_side = 360                  # 인위적 강하 상태
+        for _ in range(ADAPTIVE_RESTORE_STREAK):     # 예산 절반 미만 연속 프레임
+            w._last_render_ms = ADAPTIVE_FRAME_BUDGET_MS / 4.0
+            w._adapt_resolution()
+        self.assertEqual(w._preview_short_side, desired)
+
+
+class _ScrubEngine(QObject):
+    """테스트용 경량 엔진: seek 호출만 기록한다."""
+
+    position_changed = Signal(int)
+
+    def __init__(self):
+        super().__init__()
+        self.seeks = []
+
+    def seek(self, ms):
+        self.seeks.append(int(ms))
+
+
+class ScrubShakeTest(unittest.TestCase):
+    """스크럽 중 미리보기 화면 흔들림 방지 (2026-12-14 신고).
+
+    슬라이더 틱마다 동기 전체 렌더를 하면 UI 스레드가 포화돼 캔버스가 진동한다.
+    ① 스크럽 중 렌더+시크를 40ms 코얼레싱(최종 위치만 1회), ② 적응형 가드 동결,
+    ③ 종료 후 500ms 쿨다운에 스트릭 리셋해야 한다.
+    """
+
+    DURATION_S = 30.0
+
+    def _widget(self):
+        scenes, _ = parse_lrc_to_scenes(SECTIONED_LRC,
+                                        audio_duration_s=self.DURATION_S)
+        w = MvPreviewWidget()
+        w.resize(1280, 720)
+        w.show()
+        _app.processEvents()
+        w.set_render_context(scenes, duration_s=self.DURATION_S)
+        return w
+
+    def test_rapid_scrub_coalesces_to_single_render(self):
+        from PySide6.QtTest import QTest
+        w = self._widget()
+        renders = []
+        orig_render = w._renderer.render_frame
+        w._renderer.render_frame = lambda t: (renders.append(t), orig_render(t))[1]
+        w._on_scrub_press()
+        for v in range(100, 900, 50):            # 16개 틱 연속 발생
+            w.scrub.setValue(v)
+        self.assertEqual(len(renders), 0)        # 코얼레싱 중 동기 렌더 없음
+        final_ms = int(850 * self.DURATION_S * 1000 / 999)
+        self.assertEqual(w._scrub_pending_ms, final_ms)
+        QTest.qWait(SCRUB_RENDER_COALESCE_MS + 40)
+        _app.processEvents()
+        self.assertEqual(len(renders), 1)        # 타이머가 최종 위치만 1회 플러시
+        self.assertAlmostEqual(renders[0], final_ms / 1000.0, places=3)
+
+    def test_release_flushes_seek_and_calm_resets_streaks(self):
+        from PySide6.QtTest import QTest
+        eng = _ScrubEngine()
+        w = self._widget()
+        w.attach_engine(eng)
+        w.scrub.sliderPressed.emit()
+        w.scrub.setValue(300)
+        w.scrub.setValue(650)
+        w.scrub.sliderReleased.emit()            # 즉시 플러시: 최종 위치만 시크
+        self.assertEqual(eng.seeks, [int(650 * self.DURATION_S * 1000 / 999)])
+        self.assertTrue(w._scrub_active)         # 쿨다운 중에는 아직 스크럽 상태
+        QTest.qWait(SCRUB_CALM_MS + 60)
+        _app.processEvents()
+        self.assertFalse(w._scrub_active)
+        self.assertEqual((w._slow_streak, w._fast_streak), (0, 0))
+
+    def test_guard_frozen_during_scrub(self):
+        """스크럽 중에는 느린 프레임이 해상도를 자극해 강하↔복구 펌핑을 만들면 안 된다."""
+        from ui.mv_preview_widget import ADAPTIVE_SHRINK_STREAK
+        w = self._widget()
+        before = w._preview_short_side
+        w._scrub_active = True
+        for _ in range(ADAPTIVE_SHRINK_STREAK + 2):   # 예산 초과 연속 주입
+            w._last_render_ms = 60.0
+            w._adapt_resolution()
+        self.assertEqual(w._preview_short_side, before)   # 동결: 강하 금지
+        w._scrub_active = False
+        for _ in range(ADAPTIVE_SHRINK_STREAK):
+            w._last_render_ms = 60.0
+            w._adapt_resolution()
+        self.assertLess(w._preview_short_side, before)   # 종료 후엔 정상 동작
+
+
+class MvTransportTest(unittest.TestCase):
+    """MV 미리보기 탭의 재생/일시정지 토글 + 정지 버튼 (2026-12-14 요청)."""
+
+    DURATION_S = 30.0
+
+    def _widget(self):
+        scenes, _ = parse_lrc_to_scenes(SECTIONED_LRC, audio_duration_s=self.DURATION_S)
+        w = MvPreviewWidget()
+        w.resize(1280, 720)
+        w.show()
+        _app.processEvents()
+        w.set_render_context(scenes, duration_s=self.DURATION_S)
+        return w
+
+    def test_buttons_emit_signals(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        w = self._widget()
+        events = []
+        w.play_toggled.connect(lambda: events.append("toggle"))
+        w.stop_clicked.connect(lambda: events.append("stop"))
+        QTest.mouseClick(w.btn_play_toggle, Qt.LeftButton)
+        QTest.mouseClick(w.btn_stop, Qt.LeftButton)
+        self.assertEqual(events, ["toggle", "stop"])
+
+    def test_set_transport_state_switches_text(self):
+        w = self._widget()
+        w.set_transport_state(True)
+        self.assertEqual(w.btn_play_toggle.text(), "일시정지")
+        w.set_transport_state(False)
+        self.assertEqual(w.btn_play_toggle.text(), "재생")
+
+    def test_current_seconds_and_reset_position(self):
+        from PySide6.QtCore import Qt
+        w = self._widget()
+        w.scrub.setValue(500)
+        _app.processEvents()
+        self.assertAlmostEqual(w.current_seconds(), 15.0, places=1)
+        w.reset_position()
+        self.assertEqual(w._current_ms, 0)
+        self.assertEqual(w.scrub.value(), 0)
+
+
+class MvTransportGuiTest(unittest.TestCase):
+    """MainWindow 배선: MV 탭 버튼이 공유 오디오 엔진을 메인탭과 동일 경로로 제어.
+
+    MainWindow는 무겁고 오프스크린 종료 시 기존 크래시가 있어 테스트 간 창을
+    공유한다(setUpClass). 실제 사용자 설정 복원(긴 LRC 길이 등)으로 스크럽
+    위치가 왜곡되므로 각 테스트에서 결정적 렌더 컨텍스트를 재주입한다.
+    """
+
+    DURATION_S = 30.0
+    _gui = None
+
+    @classmethod
+    def setUpClass(cls):
+        import karaoke_gui
+        cls._gui = karaoke_gui.MainWindow()
+        cls._gui.resize(1400, 900)
+        cls._gui.show()
+        _app.processEvents()
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._gui is not None:
+            cls._gui.close()
+            cls._gui.deleteLater()
+            _app.processEvents()
+            cls._gui = None
+
+    def _fresh_preview(self):
+        """사용자 설정 주입을 덮어써 결정적 30초 컨텍스트로 되돌린다."""
+        scenes, _ = parse_lrc_to_scenes(SECTIONED_LRC, audio_duration_s=self.DURATION_S)
+        w = self._gui.export_section.mv_preview
+        w.set_render_context(scenes, duration_s=self.DURATION_S)
+        _app.processEvents()
+        return w
+
+    def test_play_from_scrub_position_when_stopped(self):
+        from unittest import mock
+        gui = self._gui
+        panel = gui.audio_editor_panel
+        started = []
+        orig_start = gui._start_integrated_playback
+        gui._start_integrated_playback = lambda start_sec=None: started.append(start_sec)
+        try:
+            w = self._fresh_preview()
+            w.scrub.setValue(500)   # ≈15초 지점
+            _app.processEvents()
+            with mock.patch.object(type(panel), "is_playing", False), \
+                    mock.patch.object(type(panel), "is_paused", False):
+                gui._on_mv_play_toggle()
+        finally:
+            gui._start_integrated_playback = orig_start
+        self.assertEqual(len(started), 1)
+        self.assertAlmostEqual(started[0], 15.0, places=1)
+
+    def test_pause_and_resume_routing(self):
+        from unittest import mock
+        gui = self._gui
+        panel = gui.audio_editor_panel
+        calls = []
+        orig_pause, orig_resume = panel.pause_playback, panel.resume_playback
+        panel.pause_playback = lambda: calls.append("pause")
+        panel.resume_playback = lambda: calls.append("resume")
+        try:
+            self._fresh_preview()
+            with mock.patch.object(type(panel), "is_playing", True), \
+                    mock.patch.object(type(panel), "is_paused", False):
+                gui._on_mv_play_toggle()
+            with mock.patch.object(type(panel), "is_playing", False), \
+                    mock.patch.object(type(panel), "is_paused", True):
+                gui._on_mv_play_toggle()
+        finally:
+            panel.pause_playback, panel.resume_playback = orig_pause, orig_resume
+        self.assertEqual(calls, ["pause", "resume"])
+
+    def test_stop_button_resets_canvas_and_main_preview(self):
+        gui = self._gui
+        w = self._fresh_preview()
+        w.scrub.setValue(500)
+        _app.processEvents()
+        w.btn_stop.click()
+        _app.processEvents()
+        self.assertEqual(w._current_ms, 0)
+        self.assertEqual(gui.preview_section.preview_time_label.text(), "0:00.00 / 0:00.00")
+
+
+class MvEffectEditorTest(unittest.TestCase):
+    """영상 효과 사용자 편집(2026-12-14 요청): EffectSettings + 모달 다이얼로그.
+
+    기본값은 기존 하드코딩 상수와 동일해야 하며(회귀 방지), 설정 주입 시에만
+    카메라 출력이 변해야 한다. 모달 위젯 ↔ EffectSettings 왕복도 검증한다.
+    """
+
+    def _scenes(self):
+        scenes, _ = parse_lrc_to_scenes(SECTIONED_LRC, audio_duration_s=30.0)
+        return scenes
+
+    def test_defaults_match_legacy_constants(self):
+        """기본 EffectSettings → 이전 상수 공식과 동일한 카메라 출력."""
+        cam = CameraMachine(self._scenes(), None)   # effects=None → 기본값
+        quarter = DRIFT_PERIOD_SEC / 4.0
+        self.assertAlmostEqual(cam.drift_offset_x(quarter), DRIFT_RATIO, places=9)
+        # 휘핑: Chorus 경계(15.0s) 직후 0.05s — 어택 램프 통과 후 ease-out 감쇠
+        dt = 0.05
+        decay = (1.0 - dt / PAN_DURATION_SEC) ** 3 * min(1.0, dt / PAN_ATTACK_SEC)
+        expected = -PAN_SHIFT_RATIO * decay   # idx=1(Chorus) → 방향 -1
+        self.assertAlmostEqual(cam.pan_offset_x(15.0 + dt), expected, places=9)
+        # 줌: 온셋 없는 Verse 1 중간 지점 = 선형 푸시인만
+        self.assertGreater(cam.zoom_at(10.0), 1.0)
+        self.assertLessEqual(cam.zoom_at(10.0), ZOOM_MAX)
+
+    def test_disable_effects_zeroes_output(self):
+        fx = EffectSettings(drift_enabled=False, whip_enabled=False,
+                            flash_enabled=False)
+        cam = CameraMachine(self._scenes(), None, fx)
+        for t in (7.3, 15.06, 22.1, 28.9):
+            self.assertEqual(cam.drift_offset_x(t), 0.0)
+            self.assertEqual(cam.pan_offset_x(t), 0.0)
+        feats = FeatureTrack(fps=30, bass_energy=np.zeros(900),
+                              total_energy=np.zeros(900), onsets=[15.0])
+        cam_f = CameraMachine(self._scenes(), feats, fx)
+        self.assertEqual(cam_f.flash_alpha(15.02), 0.0)
+
+    def test_zoom_strength_and_snap_bump_scaling(self):
+        scenes = []   # 장면 없음 → base=ZOOM_DEFAULT 상수, 스냅만 변동
+        feats = FeatureTrack(fps=30, bass_energy=np.zeros(900),
+                             total_energy=np.zeros(900), onsets=[10.0])
+        dt = 0.03   # 어택 구간: env = dt/SNAP_ATTACK_SEC
+        env = dt / SNAP_ATTACK_SEC
+        base_fx = EffectSettings(zoom_strength_pct=0.0, snap_bump_pct=100.0)
+        strong_fx = EffectSettings(zoom_strength_pct=0.0, snap_bump_pct=200.0)
+        cam_a = CameraMachine(scenes, feats, base_fx)
+        cam_b = CameraMachine(scenes, feats, strong_fx)
+        t = 10.0 + dt
+        self.assertAlmostEqual(cam_a.zoom_at(t), ZOOM_DEFAULT + SNAP_BUMP * env, places=9)
+        self.assertAlmostEqual(cam_b.zoom_at(t),
+                               ZOOM_DEFAULT + 2.0 * SNAP_BUMP * env, places=9)
+        # 줌 강도 0% → 장면 내 푸시인 제거(온셋 없으므로 정확히 1.0)
+        cam_c = CameraMachine(self._scenes(), None,
+                              EffectSettings(zoom_strength_pct=0.0))
+        self.assertEqual(cam_c.zoom_at(10.0), 1.0)
+
+    def test_motion_speed_scales_time_axis(self):
+        """모션 속도 배율 = 시간축 곱: speed 2배가 반 시간 후와 동일해야 한다."""
+        scenes = self._scenes()
+        cam_fast = CameraMachine(scenes, None, EffectSettings(motion_speed=2.0))
+        cam_slow = CameraMachine(scenes, None, EffectSettings(motion_speed=1.0))
+        for t in (7.3, 15.1, 22.4):
+            self.assertAlmostEqual(cam_fast.drift_offset_x(t),
+                                   cam_slow.drift_offset_x(t * 2.0), places=9)
+        # 휘핑도 동일 시간축: 경계 직후 0.10s@2배 == 0.20s@1배 (스케일된 dt 모두 0.20)
+        self.assertAlmostEqual(cam_fast.pan_offset_x(15.0 + 0.10),
+                               cam_slow.pan_offset_x(15.0 + 0.20), places=9)
+
+    def test_from_dict_clamps_and_ignores_bad_values(self):
+        fx = EffectSettings.from_dict({
+            "drift_amp_pct": 99.0,        # 상한 10으로 클램프
+            "motion_speed": 5.0,         # 상한 2.0으로 클램프
+            "whip_duration_ms": -3,      # 하한 80으로 클램프
+            "drift_enabled": "yes",      # 타입 불일치 → 기본값 유지
+            "unknown_key": 123,          # 무시
+        })
+        self.assertEqual(fx.drift_amp_pct, 10.0)
+        self.assertEqual(fx.motion_speed, 2.0)
+        self.assertEqual(fx.whip_duration_ms, 80)
+        self.assertTrue(fx.drift_enabled)
+        # 비딕셔너리 입력은 기본값
+        self.assertEqual(EffectSettings.from_dict(None).to_dict(),
+                         EffectSettings().to_dict())
+        # to_dict → from_dict 왕복 무손실
+        original = EffectSettings(drift_amp_pct=4.5, motion_speed=1.5)
+        self.assertEqual(EffectSettings.from_dict(original.to_dict()).to_dict(),
+                         original.to_dict())
+
+    def test_dialog_widget_roundtrip(self):
+        """모달 위젯 값 → get_effects()가 정확히 반영되어야 한다."""
+        from ui.mv_effect_dialog import MvEffectDialog
+        dlg = MvEffectDialog(EffectSettings(drift_amp_pct=3.0))
+        self.assertAlmostEqual(dlg.get_effects().drift_amp_pct, 3.0, places=1)
+        dlg.chk_drift.setChecked(False)
+        dlg.sl_drift_period.setValue(120)      # 12.0초
+        dlg.sl_whip_dur.setValue(400)
+        fx = dlg.get_effects()
+        self.assertFalse(fx.drift_enabled)
+        self.assertAlmostEqual(fx.drift_period_sec, 12.0, places=1)
+        self.assertEqual(fx.whip_duration_ms, 400)
+        # 기본값 버튼 → 전체 복원
+        dlg._on_reset_defaults()
+        self.assertEqual(dlg.get_effects().to_dict(), EffectSettings().to_dict())
+
+    def test_export_opts_passes_effects_through(self):
+        """ExportOptions → CompositorOpts 패스스루(미리보기·내보내기 동일본 보장)."""
+        from core.video_export import ExportOptions
+        fx = EffectSettings(drift_amp_pct=6.0, motion_speed=1.5)
+        opts = ExportOptions(audio_path="a.wav", out_path="b.mp4", scenes=[],
+                             effects=fx).compositor_opts()
+        self.assertEqual(opts.effects.to_dict(), fx.to_dict())
+
+
+class MvEffectGuiTest(unittest.TestCase):
+    """MainWindow 배선: 효과 편집 버튼 → 모달 → 적용 시 opts/저장 동기화."""
+
+    DURATION_S = 30.0
+    _gui = None
+
+    @classmethod
+    def setUpClass(cls):
+        import karaoke_gui
+        cls._gui = karaoke_gui.MainWindow()
+        cls._gui.resize(1400, 900)
+        cls._gui.show()
+        QApplication.instance().processEvents()
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._gui is not None:
+            cls._gui.close()
+            cls._gui.deleteLater()
+            QApplication.instance().processEvents()
+            cls._gui = None
+
+    def test_button_opens_dialog_and_applies_effects(self):
+        from unittest import mock
+        from PySide6.QtWidgets import QDialog
+        gui = self._gui
+        gui._mv_effects = EffectSettings(drift_amp_pct=5.0)
+        captured = {}
+        import karaoke_gui
+        orig_dialog_cls = karaoke_gui.MvEffectDialog
+
+        class SpyDialog(orig_dialog_cls):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                captured["dlg"] = self
+
+            def exec(self):
+                return QDialog.DialogCode.Accepted
+
+        saved_save = gui._save_settings
+        gui._save_settings = lambda: None
+        try:
+            with mock.patch.object(karaoke_gui, "MvEffectDialog", SpyDialog):
+                gui.export_section.mv_preview.btn_edit_effects.click()
+                QApplication.instance().processEvents()
+        finally:
+            gui._save_settings = saved_save
+        # 적용 결과: 미리보기 opts와 라벨 스타일 경로에 동일본 반영
+        opts = gui._build_mv_render_opts()
+        self.assertAlmostEqual(opts.effects.drift_amp_pct, 5.0, places=1)
+        dlg = captured.get("dlg")
+        self.assertIsNotNone(dlg)
+        self.assertAlmostEqual(dlg.get_effects().drift_amp_pct, 5.0, places=1)
+
+    def test_live_preview_flush_uses_pending_fx(self):
+        gui = self._gui
+        scenes, _ = parse_lrc_to_scenes(SECTIONED_LRC, audio_duration_s=self.DURATION_S)
+        w = gui.export_section.mv_preview
+        w.set_render_context(scenes, duration_s=self.DURATION_S)
+        QApplication.instance().processEvents()
+        gui._mv_fx_live = EffectSettings(drift_enabled=False, drift_amp_pct=9.0)
+        gui._flush_fx_live_preview()
+        applied = w._opts.effects
+        self.assertFalse(applied.drift_enabled)
+        self.assertEqual(applied.drift_amp_pct, 9.0)
+        gui._mv_fx_live = None
+
+
+class SubtitleStyleUnifyTest(unittest.TestCase):
+    """메인탭 자막 라벨 ↔ MV 내보내기 미리보기 폰트·색 통일 (2026-12-14 요청).
+
+    단일 소스: GUI _color_state → CompositorOpts(fill/unfilled/outline_color)와
+    KaraokeLabel.set_subtitle_style이 같은 값을 받는다. 폰트는 MV 규칙
+    (font_size × 짧은 변/1080)을 스트립 높이에 맞춰 환산한다.
+    """
+
+    def test_export_options_passthrough_colors(self):
+        opts = ExportOptions(audio_path="a.wav", out_path="b.mp4", scenes=[],
+                             fill_color="#ff0000", unfilled_color="#00ff00",
+                             outline_color="#123456")
+        copts = opts.compositor_opts()
+        self.assertEqual(copts.fill_color, "#ff0000")
+        self.assertEqual(copts.unfilled_color, "#00ff00")
+        self.assertEqual(copts.outline_color, "#123456")
+
+    def test_karaoke_label_defaults_match_mv_spec(self):
+        from core.mv_compositor import (DEFAULT_FILL_COLOR, DEFAULT_OUTLINE_COLOR,
+                                        DEFAULT_UNFILLED_COLOR)
+        from ui.karaoke_label import KaraokeLabel
+        lbl = KaraokeLabel()
+        self.assertEqual(lbl._fill_a.name(), QColor(DEFAULT_FILL_COLOR).name())
+        self.assertEqual(lbl._empty.name(), QColor(DEFAULT_UNFILLED_COLOR).name())
+        self.assertEqual(lbl._outline.name(), QColor(DEFAULT_OUTLINE_COLOR).name())
+        self.assertEqual(lbl._font_size_1080, CompositorOpts().font_size)
+
+    def test_set_subtitle_style_and_font_formula(self):
+        from ui.karaoke_label import STRIP_FONT_GAIN, SUB_FONT_MIN_PX, KaraokeLabel
+        lbl = KaraokeLabel()
+        lbl.resize(900, 80)
+        lbl.set_subtitle_style(44, "#fbbf24", "#94a3b8", "#000000")
+        self.assertEqual(lbl._font_size_1080, 44)
+        self.assertEqual(lbl._fill_a.name(), QColor("#fbbf24").name())
+        self.assertEqual(lbl._empty.name(), QColor("#94a3b8").name())
+        # MV 규칙 환산: font_size × 높이/1080 × STRIP_FONT_GAIN, 하한 SUB_FONT_MIN_PX
+        expected = max(SUB_FONT_MIN_PX, round(44 * 80 / 1080.0 * STRIP_FONT_GAIN))
+        self.assertEqual(lbl._compute_font_px(), expected)
+        # paintEvent가 크래시 없이 렌더되는지 (오프스크린 grab)
+        lbl.set_karaoke_line([(0.0, 2.0, "안녕"), (2.0, 4.0, "하세요")], position=1.0)
+        img = lbl.grab()
+        self.assertGreater(img.height(), 0)
+
+    def test_invalid_color_keeps_previous(self):
+        from ui.karaoke_label import KaraokeLabel
+        lbl = KaraokeLabel()
+        before = lbl._fill_a.name()
+        lbl.set_subtitle_style(44, "garbage-color", "#94a3b8", "#000000")
+        self.assertEqual(lbl._fill_a.name(), before)
 
 
 class LrcSpacingTest(unittest.TestCase):
@@ -730,7 +1357,9 @@ class IntegrationExportTest(unittest.TestCase):
             probe = subprocess.run(
                 [ffprobe, "-v", "error", "-print_format", "json",
                  "-show_format", "-show_streams", out_path],
-                capture_output=True, text=True, check=True)
+                capture_output=True, text=True, encoding="utf-8", check=True)
+                # ffprobe JSON은 UTF-8인데 텍스트 모드가 로케일(cp949)로 디코딩하면
+                # 한글 제목/경로 바이트에서 UnicodeDecodeError → stdout=None이 된다.
             info = json.loads(probe.stdout)
             streams = info.get("streams", [])
             v = next((s for s in streams if s.get("codec_type") == "video"), None)

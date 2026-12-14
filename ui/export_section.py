@@ -12,7 +12,7 @@
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QProgressBar, QPushButton, QSlider, QVBoxLayout, QWidget,
+    QProgressBar, QPushButton, QSlider, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from core.mv_compositor import CompositorOpts
@@ -21,8 +21,26 @@ from ui.mv_preview_widget import MvPreviewWidget
 # 화면비 프리셋 → (가로비, 세로비). 기본 16:9(기획서 FR-4).
 ASPECT_PRESETS = (("16:9", 16, 9), ("9:16", 9, 16), ("1:1", 1, 1), ("4:5", 4, 5))
 
-# 짧은 변 해상도 사다리(기획서 FR-4): 기본 1080.
-RESOLUTION_LADDER = ((360, "360p"), (480, "480p"), (720, "720p"), (1080, "1080p"))
+# 짧은 변 해상도 사다리: 콤보에는 화면비별로 환산된 정확한 WxH로 표시한다
+# (lyricvid의 "WIDTHxHEIGHT 직접 지정" 모델 벤치마크). 1024 런은 정방형
+# 1024x1024 프리셋용, 1440/2160은 고해상도 캔버스 추종용(2026-12-14 요청).
+RESOLUTION_LADDER = ((360, "360p"), (480, "480p"), (720, "720p"), (1024, "1024"),
+                     (1080, "1080p"), (1440, "1440p"), (2160, "2160p"))
+CUSTOM_RESOLUTION = "CUSTOM"    # 해상도 콤보 '직접 입력' 선택자
+CUSTOM_MIN_SIDE, CUSTOM_MAX_SIDE = 256, 4320
+
+
+def dims_for_aspect(aspect_key: str, short_side: int):
+    """화면비 + 짧은 변 → 정확한 (가로, 세로) 짝수 픽셀.
+
+    16:9+1080 → (1920, 1080), 1:1+1024 → (1024, 1024)처럼 지정한 크기와
+    정확히 일치해야 한다. 홀수 환산값은 짝수로 내림(yuv420p 호환)."""
+    ratio = next(((w, h) for k, w, h in ASPECT_PRESETS if k == aspect_key), (16, 9))
+    w_ratio, h_ratio = ratio
+    short_even = max(2, short_side // 2 * 2)
+    if w_ratio >= h_ratio:
+        return max(2, round(short_side * w_ratio / h_ratio) // 2 * 2), short_even
+    return short_even, max(2, round(short_side * h_ratio / w_ratio) // 2 * 2)
 
 FONT_MIN, FONT_MAX, FONT_DEFAULT = 24, 72, 44   # 기획서 FR-5 (1920 기준 픽셀)
 
@@ -89,18 +107,39 @@ class ExportSection(QFrame):
             self.aspect_combo.addItem(label)
         self.aspect_combo.setCurrentText("16:9")
         self.aspect_combo.setFixedWidth(80)
-        self.aspect_combo.currentTextChanged.connect(lambda _: self.settings_changed.emit())
+        self.aspect_combo.currentTextChanged.connect(self._on_aspect_changed)
         row.addWidget(self.aspect_combo)
 
         row.addWidget(QLabel("해상도:"))
         self.resolution_combo = QComboBox()
         self.resolution_combo.setStyleSheet(_COMBO_STYLE)
-        for short_side, label in RESOLUTION_LADDER:
-            self.resolution_combo.addItem(label, short_side)
-        self.resolution_combo.setCurrentText("1080p")
-        self.resolution_combo.setFixedWidth(90)
-        self.resolution_combo.currentIndexChanged.connect(lambda _: self.settings_changed.emit())
+        self.resolution_combo.setFixedWidth(110)
+        self.resolution_combo.currentIndexChanged.connect(self._on_resolution_changed)
         row.addWidget(self.resolution_combo)
+
+        # 해상도 '직접 입력'(CUSTOM) 선택 시에만 보이는 가로/세로 필드.
+        self.custom_w_label = QLabel("가로:")
+        self.custom_w_label.setVisible(False)
+        row.addWidget(self.custom_w_label)
+        self.custom_w_spin = QSpinBox()
+        self.custom_w_spin.setRange(CUSTOM_MIN_SIDE, CUSTOM_MAX_SIDE)
+        self.custom_w_spin.setValue(1920)
+        self.custom_w_spin.setFixedWidth(72)
+        self.custom_w_spin.valueChanged.connect(lambda _: self.settings_changed.emit())
+        self.custom_w_spin.setVisible(False)
+        row.addWidget(self.custom_w_spin)
+        self.custom_h_label = QLabel("세로:")
+        self.custom_h_label.setVisible(False)
+        row.addWidget(self.custom_h_label)
+        self.custom_h_spin = QSpinBox()
+        self.custom_h_spin.setRange(CUSTOM_MIN_SIDE, CUSTOM_MAX_SIDE)
+        self.custom_h_spin.setValue(1080)
+        self.custom_h_spin.setFixedWidth(72)
+        self.custom_h_spin.valueChanged.connect(lambda _: self.settings_changed.emit())
+        self.custom_h_spin.setVisible(False)
+        row.addWidget(self.custom_h_spin)
+
+        self._populate_resolution_combo("16:9", select_side=1080)
 
         row.addWidget(QLabel("자막 크기:"))
         self.font_slider = QSlider(Qt.Horizontal)
@@ -197,20 +236,60 @@ class ExportSection(QFrame):
         self.font_label.setText(f"{value}px")
         self.settings_changed.emit()
 
+    # ---------- 해상도 콤보(정확 WxH 라벨 + 직접 입력) ----------
+
+    def _populate_resolution_combo(self, aspect_key: str, select_side=None):
+        """해상도 콤보를 화면비별 정확한 WxH 라벨로 채운다(직접 입력 포함).
+
+        선택 상태는 이전 짧은 변 값 기준으로 보존한다. 신호를 차단해
+        콤보 재구성만으로 settings_changed가 발화하지 않게 한다.
+        """
+        prev = self.resolution_combo.currentData()
+        self.resolution_combo.blockSignals(True)
+        self.resolution_combo.clear()
+        for short_side, _label in RESOLUTION_LADDER:
+            w, h = dims_for_aspect(aspect_key, short_side)
+            self.resolution_combo.addItem(f"{w}x{h}", short_side)
+        self.resolution_combo.addItem("직접 입력", CUSTOM_RESOLUTION)
+        target = select_side if select_side is not None else prev
+        idx = self.resolution_combo.findData(target)
+        if idx < 0:
+            idx = self.resolution_combo.findData(1080)
+        if idx >= 0:
+            self.resolution_combo.setCurrentIndex(idx)
+        self.resolution_combo.blockSignals(False)
+        self._sync_custom_visibility()
+
+    def _on_aspect_changed(self, _text: str):
+        self._populate_resolution_combo(self.aspect_combo.currentText())
+        self.settings_changed.emit()
+
+    def _on_resolution_changed(self, _index: int):
+        self._sync_custom_visibility()
+        self.settings_changed.emit()
+
+    def _sync_custom_visibility(self):
+        custom = self.resolution_combo.currentData() == CUSTOM_RESOLUTION
+        for w in (self.custom_w_label, self.custom_w_spin,
+                  self.custom_h_label, self.custom_h_spin):
+            w.setVisible(custom)
+
     # ---------- 값 수집/주입 ----------
 
     def build_compositor_opts(self, sub_x: float, sub_y: float) -> CompositorOpts:
-        """현재 위젯 값 + 드래그된 자막 좌표로 렌더 옵션을 조립한다."""
+        """현재 위젯 값 + 드래그된 자막 좌표로 렌더 옵션을 조립한다.
+
+        해상도는 화면비별 정확한 WxH(dims_for_aspect) 또는 직접 입력값을 쓴다.
+        직접 입력은 짝수로 내림해 yuv420p 인코딩과 맞춘다.
+        """
         aspect_key = self.aspect_combo.currentText()
-        short_side = self.resolution_combo.currentData() or 1080
-        ratio = next(((w, h) for k, w, h in ASPECT_PRESETS if k == aspect_key), (16, 9))
-        w_ratio, h_ratio = ratio
-        if w_ratio >= h_ratio:
-            width = max(2, round(short_side * w_ratio / h_ratio))
-            height = short_side
+        mode = self.resolution_combo.currentData()
+        if mode == CUSTOM_RESOLUTION:
+            width = max(2, self.custom_w_spin.value() // 2 * 2)
+            height = max(2, self.custom_h_spin.value() // 2 * 2)
         else:
-            width = short_side
-            height = max(2, round(short_side * h_ratio / w_ratio))
+            short_side = mode or 1080
+            width, height = dims_for_aspect(aspect_key, short_side)
         return CompositorOpts(
             width=width, height=height, fps=30,
             subs_on=self.chk_subs.isChecked(),
@@ -258,10 +337,21 @@ class ExportSection(QFrame):
             aspect = data.get("aspect")
             if aspect in {k for k, _w, _h in ASPECT_PRESETS}:
                 self.aspect_combo.setCurrentText(aspect)
+            res_mode = data.get("res_mode")
             short_side = data.get("short_side")
-            idx = self.resolution_combo.findData(short_side)
-            if idx >= 0:
-                self.resolution_combo.setCurrentIndex(idx)
+            if res_mode == "custom":
+                idx = self.resolution_combo.findData(CUSTOM_RESOLUTION)
+                if idx >= 0:
+                    self.resolution_combo.setCurrentIndex(idx)
+                cw, ch = data.get("custom_w"), data.get("custom_h")
+                if isinstance(cw, int):
+                    self.custom_w_spin.setValue(cw)   # 범위 내 자동 클램프
+                if isinstance(ch, int):
+                    self.custom_h_spin.setValue(ch)
+            else:
+                idx = self.resolution_combo.findData(short_side)
+                if idx >= 0:
+                    self.resolution_combo.setCurrentIndex(idx)
             font_size = data.get("font_size")
             if isinstance(font_size, int) and FONT_MIN <= font_size <= FONT_MAX:
                 self.font_slider.setValue(font_size)
@@ -281,9 +371,14 @@ class ExportSection(QFrame):
 
     def collect_settings(self) -> dict:
         """저장용 현재 값. karaoke_gui._save_settings에 병합된다."""
+        mode = self.resolution_combo.currentData()
+        custom = mode == CUSTOM_RESOLUTION
         return {
             "aspect": self.aspect_combo.currentText(),
-            "short_side": self.resolution_combo.currentData(),
+            "res_mode": "custom" if custom else "preset",
+            "short_side": None if custom else mode,
+            "custom_w": self.custom_w_spin.value() if custom else None,
+            "custom_h": self.custom_h_spin.value() if custom else None,
             "font_size": self.font_slider.value(),
             "subs_on": self.chk_subs.isChecked(),
             "grain": self.chk_grain.isChecked(),

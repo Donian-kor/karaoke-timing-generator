@@ -5,6 +5,7 @@
 프레임당 비용 = 카메라 변환 drawImage + 자막 텍스트 + 오버레이 몇 장.
 카메라 상태 머신: 장면별 선형 푸시인 + 온셋 스냅 줌(감쇠 300ms, 클램프 1.0~1.12)
 + 장면 경계 휘핑 팬(250ms ease-out)과 화이트 플래시(2프레임, 알파 ≤0.15).
+위 값들은 EffectSettings 기본값이며 MV 미리보기 '효과 편집' 모달에서 사용자 조정 가능.
 자막 채움 로직은 ui/karaoke_label.py의 _compute_fill_width와 동일 의미론을 유지한다.
 UI 의존성은 PySide6 QPainter뿐이며 오프스크린 QImage으로도 동작한다(헤드리스 테스트 가능).
 """
@@ -12,7 +13,7 @@ UI 의존성은 PySide6 QPainter뿐이며 오프스크린 QImage으로도 동작
 import math
 import random
 from bisect import bisect_right
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 
 import numpy as np
 from PySide6.QtCore import QRectF, QPointF, Qt
@@ -56,6 +57,69 @@ DEFAULT_FILL_COLOR = "#fbbf24"    # 채워진 단어(하이라이트)
 DEFAULT_UNFILLED_COLOR = "#94a3b8"  # 미채움 단어
 DEFAULT_OUTLINE_COLOR = "#000000"   # 외곽선 스트로크
 
+# 효과 설정 필드별 허용 범위(저장값 복원 시 클램프). UI 슬라이더 범위와 일치.
+_FX_NUM_RANGES = {
+    "drift_amp_pct": (0.0, 10.0),        # 켄번즈 좌우 흔들림 진폭(캔버스 너비 %)
+    "drift_period_sec": (3.0, 20.0),     # 흔들림 주기(초)
+    "whip_shift_pct": (0.0, 20.0),       # 장면 전환 휘핑 이동량(%)
+    "whip_duration_ms": (80, 600),       # 휘핑 지속시간(ms)
+    "zoom_strength_pct": (0.0, 200.0),   # 장면별 푸시인 강도(기본 목표 배율 대비 %)
+    "snap_bump_pct": (0.0, 200.0),       # 비트 온셋 스냅 럼프 강도(%)
+    "flash_alpha": (0.0, 0.30),          # 화이트 플래시 알파
+    "motion_speed": (0.5, 2.0),          # 전체 모션 속도 배율
+}
+_FX_BOOL_KEYS = ("drift_enabled", "whip_enabled", "zoom_enabled",
+                 "snap_zoom_enabled", "flash_enabled")
+
+
+@dataclass
+class EffectSettings:
+    """사용자 편집 가능한 카메라·시각 효과 설정(MV 미리보기 '효과 편집' 모달).
+
+    기본값은 기존 하드코딩 상수와 동일해 설정 없이도 이전 동작을 그대로 유지한다.
+    저장된 딕셔너리는 from_dict로 복원하며 범위 밖 값은 클램프된다.
+    motion_speed는 모든 모션의 시간축에 곱해 체감 속도를 조절한다(크면 빠르게).
+    """
+
+    # 켄번즈 드리프트 팬 — 재생 내내 상시 좌우로 흔들리는 사인 모션
+    drift_enabled: bool = True
+    drift_amp_pct: float = DRIFT_RATIO * 100.0      # 진폭: 캔버스 너비 대비 %
+    drift_period_sec: float = DRIFT_PERIOD_SEC      # 흔들림 주기(초)
+    # 휘핑 팬 — 장면 경계 직후 수평으로 쏠렸다 ease-out 복귀
+    whip_enabled: bool = True
+    whip_shift_pct: float = PAN_SHIFT_RATIO * 100.0  # 이동량: 캔버스 너비 대비 %
+    whip_duration_ms: int = int(PAN_DURATION_SEC * 1000)
+    # 줌 푸시인 — 장면 진행에 따른 점진 확대
+    zoom_enabled: bool = True
+    zoom_strength_pct: float = 100.0   # 장면별 목표 배율의 강도(%)
+    # 비트 스냅 줌 — 온셋마다 짧게 붙었다 감쇠하는 줌
+    snap_zoom_enabled: bool = True
+    snap_bump_pct: float = 100.0       # SNAP_BUMP 강도(%)
+    # 화이트 플래시 — 장면 경계 2프레임 백플래시
+    flash_enabled: bool = True
+    flash_alpha: float = FLASH_ALPHA
+    # 전체 모션 속도 배율(주기·지속시간·스냅 감쇠에 균일 적용)
+    motion_speed: float = 1.0
+
+    @classmethod
+    def from_dict(cls, data) -> "EffectSettings":
+        """저장값(dict) 복원: 타입 검증 + 범위 클램프 + 알 수 없는 키 무시."""
+        fx = cls()
+        if not isinstance(data, dict):
+            return fx
+        for key in _FX_BOOL_KEYS:
+            if isinstance(data.get(key), bool):
+                setattr(fx, key, data[key])
+        for key, (lo, hi) in _FX_NUM_RANGES.items():
+            val = data.get(key)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                continue
+            setattr(fx, key, max(lo, min(hi, float(val))))
+        return fx
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
 
 @dataclass
 class CompositorOpts:
@@ -76,6 +140,8 @@ class CompositorOpts:
     fill_color: str = DEFAULT_FILL_COLOR
     unfilled_color: str = DEFAULT_UNFILLED_COLOR
     outline_color: str = DEFAULT_OUTLINE_COLOR
+    # 카메라·시각 효과(효과 편집 모달에서 사용자 설정). 기본값=기존 상수 동작.
+    effects: EffectSettings = field(default_factory=EffectSettings)
 
     def short_side(self) -> int:
         return min(self.width, self.height)
@@ -119,13 +185,29 @@ def extract_palette(img: QImage, n_colors: int = 2):
 
 
 class CameraMachine:
-    """장면·온셋 피처로부터 프레임별 줌/팬/플래시 상태를 계산한다."""
+    """장면·온셋 피처 + 사용자 효과 설정(EffectSettings)으로부터
+    프레임별 줌/팬/플래시 상태를 계산한다."""
 
-    def __init__(self, scenes, features):
+    def __init__(self, scenes, features, effects=None):
         self.scenes = scenes or []
         self.features = features
+        self.fx = effects or EffectSettings()
         self._starts = [s.start_s for s in self.scenes]
         self._onsets = list(getattr(features, "onsets", []) or [])
+
+    def _speed(self) -> float:
+        """모션 속도 배율(방어 클램프 포함). 시간축에 곱해 체감 속도를 조절한다."""
+        s = float(getattr(self.fx, "motion_speed", 1.0))
+        return max(0.2, min(4.0, s)) if s > 0 else 1.0
+
+    @staticmethod
+    def _pct(value, lo=0.0, hi=200.0) -> float:
+        """퍼센트 강도값을 0~hi 클램프 후 비율로 반환한다."""
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            v = 100.0
+        return max(lo, min(hi, v)) / 100.0
 
     def _scene_at(self, t: float):
         idx = bisect_right(self._starts, t) - 1
@@ -136,7 +218,9 @@ class CameraMachine:
     def zoom_at(self, t: float) -> float:
         """장면별 선형 푸시인 + 최근 온셋 스냅 줌. 클램프 [1.0, ZOOM_MAX]."""
         scene = self._scene_at(t)
-        if scene is None:
+        if not getattr(self.fx, "zoom_enabled", True):
+            base = 1.0
+        elif scene is None:
             base = ZOOM_DEFAULT
         else:
             span = max(1e-6, scene.end_s - scene.start_s)
@@ -144,52 +228,72 @@ class CameraMachine:
             name = (scene.name or "").lower()
             target = ZOOM_CHORUS if "chorus" in name else (
                 ZOOM_VERSE if scene.name else ZOOM_DEFAULT)
-            base = 1.0 + (target - 1.0) * prog
+            strength = self._pct(getattr(self.fx, "zoom_strength_pct", 100.0),
+                                 lo=0.0, hi=200.0)
+            base = 1.0 + (target - 1.0) * prog * strength
         # 온셋 스냅: 어택(0~50ms 램프) 후 디케이 감쇠의 연속 엔벨로프를 쓴다.
         # 기존 즉각 점프는 스크럽 시 커버가 8%씩 튈 원인이었다(2026-12-14 신고).
         bump = 0.0
-        for o in self._onsets:
-            dt = t - o
-            if 0.0 <= dt < SNAP_ATTACK_SEC + SNAP_DECAY_SEC:
-                if dt < SNAP_ATTACK_SEC:
-                    env = dt / SNAP_ATTACK_SEC
-                else:
-                    env = max(0.0, 1.0 - (dt - SNAP_ATTACK_SEC) / SNAP_DECAY_SEC)
-                bump = max(bump, SNAP_BUMP * env)
+        if getattr(self.fx, "snap_zoom_enabled", True):
+            speed = self._speed()
+            for o in self._onsets:
+                dt = (t - o) * speed     # 모션 속도 배율 적용 시간축
+                if 0.0 <= dt < SNAP_ATTACK_SEC + SNAP_DECAY_SEC:
+                    if dt < SNAP_ATTACK_SEC:
+                        env = dt / SNAP_ATTACK_SEC
+                    else:
+                        env = max(0.0, 1.0 - (dt - SNAP_ATTACK_SEC) / SNAP_DECAY_SEC)
+                    bump = max(bump, SNAP_BUMP * env)
+            bump *= self._pct(getattr(self.fx, "snap_bump_pct", 100.0),
+                              lo=0.0, hi=200.0)
         return min(ZOOM_MAX, max(1.0, base + bump))
 
     def pan_offset_x(self, t: float) -> float:
-        """장면 경계 직후 250ms ease-out 수평 오프셋. 경계 없으면 0."""
+        """장면 경계 직후 휘핑 팬 수평 오프셋. 경계 없거나 비활성화면 0."""
+        if not getattr(self.fx, "whip_enabled", True):
+            return 0.0
         idx = bisect_right(self._starts, t) - 1
         if idx <= 0:
             return 0.0
         boundary = self.scenes[idx].start_s
-        dt = t - boundary
-        if not (0.0 <= dt < PAN_DURATION_SEC):
+        dt = (t - boundary) * self._speed()   # 모션 속도 배율 적용 시간축
+        duration_s = max(0.05, getattr(self.fx, "whip_duration_ms", 250) / 1000.0)
+        if not (0.0 <= dt < duration_s):
             return 0.0
-        frac = dt / PAN_DURATION_SEC
+        frac = dt / duration_s
         decay = (1.0 - frac) ** 3                # ease-out: 경계에서 최대 → 0 감쇠
-        # 어택 램프: 경계 직후 즉각 수평 점프(캔버스 너비의 8%)를 막는다.
+        # 어택 램프: 경계 직후 즉각 수평 점프를 막는다.
         decay *= min(1.0, dt / PAN_ATTACK_SEC)
         direction = 1.0 if idx % 2 == 0 else -1.0
-        return direction * PAN_SHIFT_RATIO * decay
+        shift = self._pct(getattr(self.fx, "whip_shift_pct", PAN_SHIFT_RATIO * 100),
+                          lo=0.0, hi=20.0)
+        return direction * shift * decay
 
     def drift_offset_x(self, t: float) -> float:
         """켄번즈 연속 드리프트 팬: 사인 기반 수평 오프셋(캔버스 너비 비율).
 
         휘핑 팬(경계 이벤트)과 분리된 상시 모션으로 켄번즈 가독성을 확보한다.
         COVER_MARGIN(1.30)의 좌우 여백보다 항상 작아 가장자리 노출 없음.
+        주기·진폭은 사용자 설정(drift_period_sec/drift_amp_pct)을 따른다.
         """
-        return DRIFT_RATIO * math.sin(2.0 * math.pi * t / DRIFT_PERIOD_SEC)
+        if not getattr(self.fx, "drift_enabled", True):
+            return 0.0
+        period = max(1.0, float(getattr(self.fx, "drift_period_sec", DRIFT_PERIOD_SEC)))
+        amp = self._pct(getattr(self.fx, "drift_amp_pct", DRIFT_RATIO * 100),
+                        lo=0.0, hi=10.0)
+        return amp * math.sin(2.0 * math.pi * t * self._speed() / period)
 
     def flash_alpha(self, t: float) -> float:
         """장면 경계 직후 FLASH_FRAMES 프레임 화이트 플래시 알파."""
+        if not getattr(self.fx, "flash_enabled", True):
+            return 0.0
         idx = bisect_right(self._starts, t) - 1
         if idx <= 0 or not self.features:
             return 0.0
         boundary = self.scenes[idx].start_s
-        frame_w = 1.0 / max(1, getattr(self.features, "fps", 30))
-        return FLASH_ALPHA if 0.0 <= t - boundary < FLASH_FRAMES * frame_w else 0.0
+        frame_w = (1.0 / max(1, getattr(self.features, "fps", 30))) / self._speed()
+        alpha = max(0.0, min(0.35, float(getattr(self.fx, "flash_alpha", FLASH_ALPHA))))
+        return alpha if 0.0 <= t - boundary < FLASH_FRAMES * frame_w else 0.0
 
 
 def compute_fill_width(fm, full_text: str, words, position: float) -> float:
@@ -247,24 +351,28 @@ class MvRenderer:
         self.opts = opts or CompositorOpts()
         self.scenes = list(scenes or [])
         self.features = features
-        self.camera = CameraMachine(self.scenes, features)
+        self.camera = CameraMachine(self.scenes, features, self.opts.effects)
         self._lines = flatten_lines(self.scenes)
         self._line_starts = [ln.start_s for ln in self._lines]
         self.palette = extract_palette(cover_img) if cover_img is not None else []
-        self._blur_pix = self._build_blur_cover(cover_img)
+        self._cover_pix = self._build_cover_base(cover_img)
         self._grain_tile = self._build_grain_tile()
         self._vignette_pix = self._build_vignette()
 
     # ---------- 사전 계산 ----------
-    def _build_blur_cover(self, cover_img):
+    def _build_cover_base(self, cover_img):
+        """선명 커버 베이스: 캔버스×COVER_MARGIN 치수로 1회만 스케일한다.
+
+        구버전은 기획서 §6.3의 '8분 다운스케일→업스케일 블러'를 통째로 메인으로
+        써서 원본이 고화질이어도 너비 약 200px 타일이 전체 화면을 덮쳐 픽셀이
+        깨져 보였다(2026-12-14 신고, 배율 1.00에서도 동일). 원본을 선명하게
+        유지하고 카메라 변환은 프레임당 drawImage 1회로 비용은 그대로다.
+        """
         if cover_img is None or cover_img.isNull():
             return None
         w = max(1, int(self.opts.width * COVER_MARGIN))
         h = max(1, int(self.opts.height * COVER_MARGIN))
-        big = cover_img.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-        small = big.scaled(max(1, w // 8), max(1, h // 8),
-                           Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-        return small.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        return cover_img.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
 
     def _build_grain_tile(self):
         rng = random.Random(GRAIN_SEED)
@@ -342,13 +450,13 @@ class MvRenderer:
             p.fillRect(0, 0, o.width, o.height, self.palette[0].darker(120))
 
     def _draw_cover(self, p: QPainter, t: float):
-        if self._blur_pix is None:
+        if self._cover_pix is None:
             return
         o = self.opts
         zoom = self.camera.zoom_at(t)
         pan_dx = self.camera.pan_offset_x(t) * o.width
         drift_dx = self.camera.drift_offset_x(t) * o.width
-        bw, bh = self._blur_pix.width(), self._blur_pix.height()
+        bw, bh = self._cover_pix.width(), self._cover_pix.height()
         x = (o.width - bw) / 2 + pan_dx + drift_dx
         y = (o.height - bh) / 2
         p.save()
@@ -356,7 +464,8 @@ class MvRenderer:
         p.translate(o.width / 2, o.height / 2)
         p.scale(zoom, zoom)
         p.translate(-o.width / 2, -o.height / 2)
-        p.drawImage(QRectF(x, y, bw, bh), self._blur_pix)
+        # 베이스가 캔버스×COVER_MARGIN이라 줌=1.0이면 1:1 블릿에 가깝다(저비용).
+        p.drawImage(QRectF(x, y, bw, bh), self._cover_pix)
         p.restore()
 
     def _draw_subtitles(self, p: QPainter, t: float):

@@ -26,12 +26,20 @@ from core.ace_step_mcp import is_studio_available
 from core.system_monitor import SystemMonitorWorker
 from core.lrc_scene import parse_lrc_to_scenes
 from core.audio_features import compute_features
+from core.mv_compositor import (
+    DEFAULT_FILL_COLOR,
+    DEFAULT_OUTLINE_COLOR,
+    DEFAULT_UNFILLED_COLOR,
+    CompositorOpts,
+    EffectSettings,
+)
 from core.video_export import ExportOptions, sanitize_title
 from core.export_worker import ExportWorker
 from ui.preview_section import PreviewSection
 from ui.settings_section import SettingsSection
 from ui.lyrics_section import LyricsSection
 from ui.export_section import ExportSection
+from ui.mv_effect_dialog import MvEffectDialog
 from ui.lrc_highlighter import LrcHighlighter
 from ui.help_dialog import HelpDialog
 from ui.system_monitor_panel import SystemMonitorPanel
@@ -89,6 +97,10 @@ class MainWindow(QWidget):
         self._last_standard = ""
         self._last_enhanced = ""
         self._pending_preview_path = None
+        self._pending_play_start_sec = None   # 트랙 로드 대기 중 재생 시작점(MV 탭 스크럽 위치)
+        # MV 영상 효과 설정(효과 편집 모달). 기본값=기존 상수 동작, settings.json에 저장.
+        self._mv_effects = EffectSettings()
+        self._mv_fx_live = None              # 모달 라이브 미리보기용 작업 사본
         self._gen_timer = None
         self._gen_start_time = None
         self._settings = self._load_settings()
@@ -107,7 +119,13 @@ class MainWindow(QWidget):
         self._preview_last_text = ""
         self._preview_history_updating = False
         self._preview_history_timer = None
-        self._color_state = self._settings.get("colors", {"current": "#fbbf24", "past": "#6b7280", "future": "#ffffff"})
+        # 자막 색 단일 진실 공급원: 메인 라벨·MV 미리보기·내보내기 MP4가 함께 읽는다.
+        # 기본값은 MV 기획서 자막색(DEFAULT_*)과 동일하게 통일(2026-12-14 요청).
+        self._color_state = self._settings.get("colors", {
+            "current": DEFAULT_FILL_COLOR,
+            "past": DEFAULT_FILL_COLOR,       # 채워진 단어(하이라이트) → MV fill_color
+            "future": DEFAULT_UNFILLED_COLOR, # 미채움 단어 → MV unfilled_color
+        })
         self._font_sizes = self._settings.get("font_sizes", {"lyrics": 13, "preview": 13})
         self._build_ui()
         # 전역 단축키: Ctrl+Space로 재생/일시정지 (텍스트 입력 중에도 동작)
@@ -131,7 +149,8 @@ class MainWindow(QWidget):
             if hasattr(self, "export_section"):
                 sub_x, sub_y = self.export_section.mv_preview.get_sub_position()
                 mv_data = {**self.export_section.collect_settings(),
-                           "sub_x": sub_x, "sub_y": sub_y}
+                           "sub_x": sub_x, "sub_y": sub_y,
+                           "effects": self._mv_effects.to_dict()}
             data = {
                 "transcription_engine": self.engine_combo.currentText(),
                 "timing_engine": self.timing_combo.currentText(),
@@ -281,6 +300,8 @@ class MainWindow(QWidget):
             mv = self._settings.get("mv")
             if isinstance(mv, dict):
                 self.export_section.load_settings(mv)
+                # 효과 편집 설정 복원(키 없으면 기본값 유지)
+                self._mv_effects = EffectSettings.from_dict(mv.get("effects"))
                 sub_x, sub_y = mv.get("sub_x"), mv.get("sub_y")
                 if isinstance(sub_x, (int, float)) and isinstance(sub_y, (int, float)):
                     self.export_section.mv_preview.set_sub_position(
@@ -441,11 +462,8 @@ class MainWindow(QWidget):
         # ── 재생 미리보기 섹션 (PreviewSection 위젯) ─────────────────────
         self.preview_section = PreviewSection()
         self.preview_section.set_compact_mode()
-        # 자막 미리보기 라벨 초기 색상 적용
-        self.preview_section.preview_lyric_label.set_fill_colors(
-            self._color_state["past"], self._color_state["past"])
-        self.preview_section.preview_lyric_label.set_empty_color(
-            self._color_state["future"])
+        # 자막 미리보기 라벨 스타일 초기 적용(MV 내보내기 미리보기와 통일)
+        self._apply_lyric_label_style()
         # 색상 콤보박스 항목에 실제 색상 스와치/글자색 적용
         self.preview_section.update_color_combo_colors(
             self._color_state["past"], self._color_state["future"])
@@ -499,6 +517,12 @@ class MainWindow(QWidget):
                 self.audio_editor_panel._playback_engine)
         except Exception:
             pass
+        # MV 탭 트랜스포트 버튼 → 공유 오디오 엔진 제어(메인탭과 동일 경로)
+        self.export_section.mv_preview.play_toggled.connect(self._on_mv_play_toggle)
+        self.export_section.mv_preview.stop_clicked.connect(self._stop_integrated_playback)
+        # 효과 편집 모달(메인 창 중앙) — 카메라·시각화 효과 사용자 편집 진입점
+        self.export_section.mv_preview.edit_effects_clicked.connect(
+            self._on_edit_effects_clicked)
         # 자막 드래그 좌표를 즉시 설정에 저장해 재실행 시에도 위치가 유지되게 한다.
         self.export_section.mv_preview.sub_position_changed.connect(
             lambda _x, _y: self._save_settings())
@@ -509,6 +533,11 @@ class MainWindow(QWidget):
         self._mv_refresh_timer.setSingleShot(True)
         self._mv_refresh_timer.setInterval(500)
         self._mv_refresh_timer.timeout.connect(self._mv_refresh_scenes)
+        # 효과 모달 라이브 미리보기 디바운스(슬라이더 드래그마다 재렌더 방지)
+        self._mv_fx_preview_timer = QTimer(self)
+        self._mv_fx_preview_timer.setSingleShot(True)
+        self._mv_fx_preview_timer.setInterval(150)
+        self._mv_fx_preview_timer.timeout.connect(self._flush_fx_live_preview)
         # QTextEdit.textChanged()는 인자가 없으므로 가변 인자 람다로 받는다(구버전: 0개 시그널에
         # lambda _ 연결로 매 변경마다 TypeError가 났음).
         self.preview.textChanged.connect(lambda *_: self._mv_schedule_refresh())
@@ -1220,7 +1249,10 @@ class MainWindow(QWidget):
     def _on_audio_track_loaded(self, which, path):
         if which == 1 and self._pending_preview_path == path:
             self._pending_preview_path = None
-            self.audio_editor_panel.play_current()
+            start_sec = self._pending_play_start_sec
+            self._pending_play_start_sec = None
+            self.audio_editor_panel.play_current(start_sec=start_sec)
+            self._update_play_btn()
 
     def _on_audio_track_load_failed(self, which, path):
         if which == 1:
@@ -1266,11 +1298,59 @@ class MainWindow(QWidget):
         self.export_section.set_warnings(warnings)
         self._mv_apply_opts()
 
-    def _mv_apply_opts(self):
-        """ExportSection 위젯 값 + 드래그 자막 좌표로 옵션 재조립 → 미리보기 반영."""
+    def _build_mv_render_opts(self) -> CompositorOpts:
+        """ExportSection 위젯 값 + 드래그 자막 좌표 + 통일된 자막색으로 렌더 opts 조립.
+
+        미리보기와 내보내기가 동일 소스(_color_state)를 쓰도록 색 오버라이드를 여기서 한다.
+        """
         sub_x, sub_y = self.export_section.mv_preview.get_sub_position()
         opts = self.export_section.build_compositor_opts(sub_x, sub_y)
+        opts.fill_color = self._color_state.get("past") or DEFAULT_FILL_COLOR
+        opts.unfilled_color = self._color_state.get("future") or DEFAULT_UNFILLED_COLOR
+        # 효과 편집 모달 설정 주입 — 미리보기·MP4 내보내기가 동일본을 쓴다(WYSIWYG).
+        opts.effects = self._mv_effects
+        return opts
+
+    def _apply_lyric_label_style(self):
+        """메인탭 KaraokeLabel에 MV 미리보기와 동일한 폰트·색을 적용한다(2026-12-14 요청)."""
+        es = getattr(self, "export_section", None)
+        font_size = es.font_slider.value() if es is not None else CompositorOpts().font_size
+        self.preview_section.preview_lyric_label.set_subtitle_style(
+            font_size,
+            self._color_state.get("past") or DEFAULT_FILL_COLOR,
+            self._color_state.get("future") or DEFAULT_UNFILLED_COLOR,
+            DEFAULT_OUTLINE_COLOR)
+
+    def _mv_apply_opts(self):
+        """옵션 재조립 → MV 미리보기 + 메인 자막 라벨 스타일 동시 반영."""
+        opts = self._build_mv_render_opts()
         self._mv_last_opts = opts
+        self.export_section.mv_preview.apply_opts(opts)
+        self._apply_lyric_label_style()
+
+    # ── 영상 효과 편집 모달 (2026-12-14 요청) ────────────────────────
+
+    def _on_edit_effects_clicked(self):
+        """'효과 편집' 버튼 → 메인 창 중앙 모달. 적용 시 저장+미리보기+내보내기 동기화."""
+        dlg = MvEffectDialog(self._mv_effects, parent=self,
+                             on_change=self._on_fx_live_preview)
+        accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        self._mv_fx_live = None
+        if accepted:
+            self._mv_effects = dlg.get_effects()
+            self._save_settings()
+        self._mv_apply_opts()
+
+    def _on_fx_live_preview(self, fx: EffectSettings):
+        """모달 위젯 변경 즉시 미리보기에 반영(저장은 '적용' 버튼까지 대기)."""
+        self._mv_fx_live = fx
+        self._mv_fx_preview_timer.start()
+
+    def _flush_fx_live_preview(self):
+        if self._mv_fx_live is None:
+            return
+        opts = self._build_mv_render_opts()
+        opts.effects = self._mv_fx_live
         self.export_section.mv_preview.apply_opts(opts)
 
     def _mv_settings_changed(self):
@@ -1338,8 +1418,7 @@ class MainWindow(QWidget):
             return
         out_path = self._unique_out_path(out_path)
 
-        sub_x, sub_y = self.export_section.mv_preview.get_sub_position()
-        r_opts = self.export_section.build_compositor_opts(sub_x, sub_y)
+        r_opts = self._build_mv_render_opts()   # 미리보기와 동일한 opts(색 통일 포함)
         features = None
         try:
             features = compute_features(audio_path, fps=r_opts.fps)
@@ -1355,7 +1434,9 @@ class MainWindow(QWidget):
             **{f: getattr(r_opts, f) for f in (
                 "width", "height", "fps", "subs_on", "sub_x", "sub_y",
                 "font_size", "grain", "vignette", "palette_gradient",
-                "letterbox", "show_sections")},
+                "letterbox", "show_sections",
+                "fill_color", "unfilled_color", "outline_color",
+                "effects")},
         )
         self._export_worker = ExportWorker(export_opts, self)
         self._export_worker.progress.connect(self.export_section.set_progress)
@@ -1591,7 +1672,15 @@ class MainWindow(QWidget):
         self._update_play_btn()
 
     def _update_play_btn(self):
-        """재생 상태에 따라 토글 버튼 텍스트와 스타일을 업데이트한다."""
+        """재생 상태에 따라 토글 버튼 텍스트와 스타일을 업데이트한다.
+
+        MV 미리보기 탭의 토글 버튼도 같은 엔진 상태를 반영한다(2026-12-14 요청).
+        """
+        try:
+            self.export_section.mv_preview.set_transport_state(
+                self.audio_editor_panel.is_playing)
+        except Exception:
+            pass   # UI 조립 중 초기 호출 등 — 다음 상태 변경 시 갱신된다
         btn = self.preview_section.btn_play_toggle
         if self.audio_editor_panel.is_playing:
             btn.setText("일시정지")
@@ -1623,18 +1712,13 @@ class MainWindow(QWidget):
         if c.isValid():
             self._color_state[key] = c.name()
             self._save_settings()
-            # 자막 미리보기 라벨 색상 즉시 반영
-            if key == "past":
-                self.preview_section.preview_lyric_label.set_fill_colors(
-                    self._color_state["past"], self._color_state["past"])
-            else:
-                self.preview_section.preview_lyric_label.set_empty_color(
-                    self._color_state["future"])
+            # 메인 라벨 + MV 미리보기 색상 즉시 반영(_mv_apply_opts가 라벨 스타일까지 동시 갱신)
+            self._mv_apply_opts()
             # 색상 콤보박스 스와치/글자색 갱신
             self.preview_section.update_color_combo_colors(
                 self._color_state["past"], self._color_state["future"])
 
-    def _start_integrated_playback(self):
+    def _start_integrated_playback(self, start_sec=None):
         audio_path = self.audio_edit.text().strip()
         if not audio_path or not os.path.exists(audio_path):
             QMessageBox.warning(self, "경고", "오디오 파일을 선택하세요.")
@@ -1644,9 +1728,12 @@ class MainWindow(QWidget):
         self.audio_editor_panel.set_lrc_text(lrc_text)
         if self.audio_editor_panel.path1 != audio_path or self.audio_editor_panel.track1 is None:
             self._pending_preview_path = audio_path
+            # MV 탭에서 시작 위치가 지정됐으면 트랙 로드 후 이어서 재생한다.
+            self._pending_play_start_sec = start_sec
             self.audio_editor_panel.open_track(1, audio_path)
             return
-        self.audio_editor_panel.play_current()
+        self._pending_play_start_sec = None
+        self.audio_editor_panel.play_current(start_sec=start_sec)
         self._update_play_btn()
 
     def _stop_integrated_playback(self):
@@ -1654,6 +1741,26 @@ class MainWindow(QWidget):
         self.preview_section.show_placeholder()
         self.preview_section.preview_time_label.setText("0:00.00 / 0:00.00")
         self._clear_preview_highlight()
+        self._update_play_btn()
+        # MV 미리보기 캔버스도 시작 위치로 초기화(엔진 위치 이벤트 누락 보완).
+        try:
+            self.export_section.mv_preview.reset_position()
+        except Exception:
+            pass
+
+    def _on_mv_play_toggle(self):
+        """MV 미리보기 탭의 재생/일시정지 토글 — 공유 엔진을 메인탭과 동일하게 제어한다.
+
+        정지 상태에서 재생 시 현재 스크럽 위치부터 시작한다(비디오 미리보기 관행).
+        """
+        panel = self.audio_editor_panel
+        if panel.is_playing:
+            panel.pause_playback()
+        elif panel.is_paused:
+            panel.resume_playback()
+        else:
+            start_sec = self.export_section.mv_preview.current_seconds()
+            self._start_integrated_playback(start_sec=start_sec)
         self._update_play_btn()
 
     def _on_speed_changed(self, text):

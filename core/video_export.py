@@ -15,12 +15,19 @@ import re
 import shutil
 import subprocess
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import soundfile as sf
 from PySide6.QtGui import QImage
 
-from core.mv_compositor import CompositorOpts, MvRenderer
+from core.mv_compositor import (
+    DEFAULT_FILL_COLOR,
+    DEFAULT_OUTLINE_COLOR,
+    DEFAULT_UNFILLED_COLOR,
+    CompositorOpts,
+    EffectSettings,
+    MvRenderer,
+)
 
 # 진행률 콜백 주기: 전체 프레임의 이 비율마다 1회(FR-7 프레임 기반)
 PROGRESS_DIVISOR = 200
@@ -53,6 +60,12 @@ class ExportOptions:
     palette_gradient: bool = True
     letterbox: bool = False
     show_sections: bool = False
+    # 자막 색: GUI가 _color_state에서 주입(메인 라벨·미리보기와 통일). 기본값은 기획서 자막색.
+    fill_color: str = DEFAULT_FILL_COLOR
+    unfilled_color: str = DEFAULT_UNFILLED_COLOR
+    outline_color: str = DEFAULT_OUTLINE_COLOR
+    # 카메라·시각 효과: 미리보기 '효과 편집' 모달 설정과 동일본(WYSIWYG 보장).
+    effects: EffectSettings = field(default_factory=EffectSettings)
 
     def compositor_opts(self) -> CompositorOpts:
         return CompositorOpts(
@@ -61,6 +74,9 @@ class ExportOptions:
             font_size=self.font_size, grain=self.grain, vignette=self.vignette,
             palette_gradient=self.palette_gradient, letterbox=self.letterbox,
             show_sections=self.show_sections,
+            fill_color=self.fill_color, unfilled_color=self.unfilled_color,
+            outline_color=self.outline_color,
+            effects=self.effects,
         )
 
 
