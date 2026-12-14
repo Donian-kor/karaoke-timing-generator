@@ -49,6 +49,7 @@ from core.mv_compositor import (
     MvRenderer,
     extract_palette,
 )
+from core.video_export import ExportOptions, build_ffmpeg_cmd
 
 SECTIONED_LRC = "\n".join([
     "[Verse 1]",
@@ -347,6 +348,57 @@ class PaletteDeterminismTest(unittest.TestCase):
     def test_null_image_empty_palette(self):
         self.assertEqual(extract_palette(None), [])
         self.assertEqual(extract_palette(QImage()), [])
+
+
+class FfmpegCmdBuildTest(unittest.TestCase):
+    """기획서 §6.9 항목 8: 인자 조립 검증(ffmpeg 실행 없이)."""
+
+    def _opts(self, **overrides):
+        scenes, _ = parse_lrc_to_scenes("[00:05.00]가사", audio_duration_s=30.0)
+        base = dict(
+            audio_path=r"C:\곡경로\노래.mp3", out_path=r"C:\출력\mv.mp4",
+            scenes=scenes, features=None, title='따옴표"개행\n테스트',
+            width=1280, height=720, fps=30, duration_s=42.5,
+        )
+        base.update(overrides)
+        return ExportOptions(**base)
+
+    def test_rawvideo_pipe_params(self):
+        cmd = build_ffmpeg_cmd(self._opts(), 42.5)
+        joined = " ".join(cmd)
+        self.assertIn("-f rawvideo", joined)
+        self.assertIn("-pix_fmt rgb24", joined)
+        self.assertIn("-s 1280x720", joined)
+        self.assertIn("-r 30", joined)
+        self.assertIn("-i pipe:0", joined)          # 프레임 파이프 입력
+        self.assertIn("-i C:\\곡경로\\노래.mp3", joined)  # 오디오 입력(한글 경로)
+        self.assertIn("-c:v libx264", joined)
+        self.assertIn("-crf 18", joined)
+        self.assertIn("-pix_fmt yuv420p", joined)   # 호환 출력 포맷
+        self.assertIn("-c:a aac", joined)
+        self.assertIn("-b:a 192k", joined)
+        self.assertIn("-movflags +faststart", joined)
+
+    def test_duration_t_flag_explicit(self):
+        """-t는 프레임 수와 동일 명시 길이(기획서 §6.4)."""
+        cmd = build_ffmpeg_cmd(self._opts(), 42.5)
+        idx = cmd.index("-t")
+        self.assertEqual(cmd[idx + 1], "42.500")
+
+    def test_title_sanitized(self):
+        cmd = build_ffmpeg_cmd(self._opts(), 42.5)
+        meta = cmd[cmd.index("-metadata") + 1]
+        title_value = meta.split("=", 1)[1]
+        self.assertNotIn('"', title_value)
+        self.assertNotIn("\n", title_value)
+        self.assertIn("따옴표 개행 테스트", title_value)
+
+    def test_sanitize_title_edge_cases(self):
+        from core.video_export import sanitize_title
+        self.assertEqual(sanitize_title(""), "MV")            # 빈 값 폴백
+        self.assertEqual(sanitize_title("   "), "MV")
+        long_title = sanitize_title("가" * 200, max_len=80)
+        self.assertLessEqual(len(long_title), 80)
 
 
 if __name__ == "__main__":
