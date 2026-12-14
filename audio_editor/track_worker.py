@@ -46,8 +46,8 @@ class _MixWorker(QThread):
         try:
             # 트랙 정렬 로직은 panel.py와 track_ops.align_pair로 공유한다.
             d1, d2, _sr = align_pair(
-                np.asarray(self.track1).copy(), np.asarray(self.track2),
-                self.sr1, self.sr2)
+                np.asarray(self.track1).copy(), self.sr1,
+                np.asarray(self.track2), self.sr2)
             mixed = d1 * self.v1 + d2 * self.v2
             peak = np.max(np.abs(mixed)) if mixed.size else 1.0
             if peak > 0.99:

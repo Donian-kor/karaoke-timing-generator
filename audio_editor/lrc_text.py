@@ -30,7 +30,10 @@ def parse_lrc(text):
         line_start = int(mm) * 60 + int(ss) + frac_from_digits(frac_s)
 
         words = []
+        first_tag_pos = None
         for wm in WORD_CAPTURE_RE.finditer(rest):
+            if first_tag_pos is None:
+                first_tag_pos = wm.start()
             wmm, wss, wfrac, wtext = wm.groups()
             wtext = re.sub(r"\s+", " ", wtext).strip()
             if wtext:
@@ -39,11 +42,16 @@ def parse_lrc(text):
                     "text": wtext,
                 })
 
+        # 첫 단어 태그 앞의 일반 텍스트는 라운드트립 시 보존해야 한다.
+        prefix = ""
+        if first_tag_pos is not None:
+            prefix = re.sub(r"\s+", " ", rest[:first_tag_pos]).strip()
+
         lyric = WORD_STRIP_RE.sub(" ", rest)
         lyric = re.sub(r"\s+", " ", lyric).strip()
         if not lyric:
             continue
-        lines.append({"start": line_start, "text": lyric, "words": words})
+        lines.append({"start": line_start, "text": lyric, "words": words, "prefix": prefix})
 
     entries = []
     for i, item in enumerate(lines):
@@ -57,6 +65,7 @@ def parse_lrc(text):
             "end": end,
             "text": item["text"],
             "words": item["words"],
+            "prefix": item.get("prefix", ""),
         })
     return entries
 
@@ -84,10 +93,12 @@ def build_lrc_text(entries):
         line_ts = fmt_lrc_ts(e["start"])
         words = e.get("words") or []
         if words:
+            prefix = (e.get("prefix") or "").strip()
+            lead = f"{prefix} " if prefix else ""
             body = "".join(
                 f"<{fmt_lrc_ts(w['start'])}>{w['text']} " for w in words
             )
-            out.append(f"[{line_ts}]{body}".rstrip())
+            out.append(f"[{line_ts}]{lead}{body}".rstrip())
         else:
             out.append(f"[{line_ts}]{e['text']}")
     return "\n".join(out) + ("\n" if out else "")

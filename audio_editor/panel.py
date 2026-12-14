@@ -611,7 +611,6 @@ class AudioEditorPanel(QWidget):
             else:
                 self.play_current(start_sec=pos)
 
-    @staticmethod
     def set_lrc_text(self, text):
         """메인 창에서 넘겨준 LRC 텍스트를 자막 레인에 표시한다."""
         self._set_lrc_entries(parse_lrc(text))
