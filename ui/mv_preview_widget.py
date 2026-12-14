@@ -15,15 +15,17 @@ from PySide6.QtWidgets import (
 
 from core.mv_compositor import CompositorOpts, MvRenderer
 
-# 미리보기 렌더 짧은 변: 캔버스 표시 크기에 동적으로 맞춘다(상한 720).
+# 미리보기 렌더 짧은 변: 캔버스 표시 크기에 동적으로 맞춘다.
+# 상한 1080(측정: 1920x1080 렌더 약 25ms/프레임으로 재생 가능), 하한 270.
 # 고정 저해상도 프레임을 크게 늘리면 깨져 보이므로 표시 크기에 추종시킨다.
-PREVIEW_MIN_SHORT_SIDE = 360
-PREVIEW_MAX_SHORT_SIDE = 720
+PREVIEW_MIN_SHORT_SIDE = 270
+PREVIEW_MAX_SHORT_SIDE = 1080
 PREVIEW_SHORT_SIDE = 480   # 초기값(첫 리사이즈 전)
 RESIZE_DEBOUNCE_MS = 200
 
-# 자막 드래그 히트 밴드: 기준선 Y ± 이 비율(캔버스 높이 대비 %)
-DRAG_BAND_RATIO = 7.0
+# 자막 드래그 히트 밴드: 기준선 Y ± 이 비율(캔버스 높이 대비 %).
+# 7%는 폰트 크기/라인 오프셋을 못 잡는 경우가 있어 9%로 확대(2026-12-14 신고).
+DRAG_BAND_RATIO = 9.0
 
 SUB_MIN_PCT = 5.0
 SUB_MAX_PCT = 95.0
@@ -185,6 +187,11 @@ class MvPreviewWidget(QWidget):
         self._duration_s = float(duration_s or 0.0)
         if opts is not None:
             self._opts = opts
+        # 컨텍스트 주입 시점에 캔버스 크기를 즉시 반영한다(디바운스 대기 중
+        # 저해상도로 보이는 창을 없애기 위해).
+        if self.canvas.width() > 1 and self.canvas.height() > 1:
+            self._preview_short_side = self._desired_short_side(
+                self.canvas.width(), self.canvas.height())
         self._rebuild_renderer()
 
     def apply_opts(self, opts: CompositorOpts):
@@ -306,19 +313,28 @@ class MvPreviewWidget(QWidget):
         self._render_current()
 
     # ---------- 자막 드래그 ----------
-    def _on_canvas_press(self, rx: float, ry: float):
+    def _in_sub_band(self, ry: float) -> bool:
         band = DRAG_BAND_RATIO / 100.0
-        sub_y = self._opts.sub_y / 100.0
-        if abs(ry - sub_y) <= band:
+        return abs(ry - self._opts.sub_y / 100.0) <= band
+
+    def _on_canvas_press(self, rx: float, ry: float):
+        if self._in_sub_band(ry):
             self._dragging = True
+            self.canvas.setCursor(Qt.SizeVerCursor)
             self._apply_drag(rx, ry)
 
     def _on_canvas_move(self, rx: float, ry: float):
         if self._dragging:
             self._apply_drag(rx, ry)
+        else:
+            # 밴드 위에서 커서를 세로 화살표로 바꿔 드래그 가능 위치를 안내한다.
+            want = Qt.SizeVerCursor if self._in_sub_band(ry) else Qt.CrossCursor
+            if self.canvas.cursor().shape() != want:
+                self.canvas.setCursor(want)
 
     def _on_canvas_release(self):
         self._dragging = False
+        self.canvas.setCursor(Qt.CrossCursor)
 
     def _apply_drag(self, rx: float, ry: float):
         new_x = max(SUB_MIN_PCT, min(SUB_MAX_PCT, rx * 100.0))
@@ -327,5 +343,10 @@ class MvPreviewWidget(QWidget):
             return
         self._opts.sub_x = round(new_x, 1)
         self._opts.sub_y = round(new_y, 1)
+        # 라이브 렌더러는 리빌드 시점 opts 사본을 들고 있으므로 좌표를 함께 갱신한다.
+        # (없으면 드래그가 미리보기에 즉시 반영되지 않아 위치 변경이 안 되는 것처럼 보인다.)
+        if self._renderer is not None:
+            self._renderer.opts.sub_x = self._opts.sub_x
+            self._renderer.opts.sub_y = self._opts.sub_y
         self.sub_position_changed.emit(self._opts.sub_x, self._opts.sub_y)
         self._render_current()   # 즉시 재렌더(WYSIWYG)

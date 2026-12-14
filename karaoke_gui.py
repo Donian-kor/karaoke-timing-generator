@@ -499,6 +499,9 @@ class MainWindow(QWidget):
                 self.audio_editor_panel._playback_engine)
         except Exception:
             pass
+        # 자막 드래그 좌표를 즉시 설정에 저장해 재실행 시에도 위치가 유지되게 한다.
+        self.export_section.mv_preview.sub_position_changed.connect(
+            lambda _x, _y: self._save_settings())
         # LRC/오디오 변경 → 디바운스 후 미리보기 갱신(타이핑마다 재렌더 방지).
         # 단어 단위 타이밍(<mm:ss.xx>)은 preview(Enhanced LRC)가 진실 공급원이므로
         # lyrics_edit(평문 가사)가 아니라 preview.textChanged를 관찰한다.
@@ -506,7 +509,9 @@ class MainWindow(QWidget):
         self._mv_refresh_timer.setSingleShot(True)
         self._mv_refresh_timer.setInterval(500)
         self._mv_refresh_timer.timeout.connect(self._mv_refresh_scenes)
-        self.preview.textChanged.connect(lambda _: self._mv_schedule_refresh())
+        # QTextEdit.textChanged()는 인자가 없으므로 가변 인자 람다로 받는다(구버전: 0개 시그널에
+        # lambda _ 연결로 매 변경마다 TypeError가 났음).
+        self.preview.textChanged.connect(lambda *_: self._mv_schedule_refresh())
         self.audio_edit.textChanged.connect(lambda _: self._mv_schedule_refresh())
 
         self.audio_workspace = QFrame(self)

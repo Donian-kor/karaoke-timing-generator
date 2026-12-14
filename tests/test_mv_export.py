@@ -55,6 +55,7 @@ from core.mv_compositor import (
     CompositorOpts,
     MvRenderer,
     extract_palette,
+    split_two_lines,
 )
 from core.video_export import (
     ExportOptions,
@@ -167,8 +168,9 @@ class LocateLineTest(unittest.TestCase):
         scenes, _ = parse_lrc_to_scenes(SECTIONED_LRC, audio_duration_s=30.0)
         self.assertIsNone(locate_line(scenes, 1.0))          # 첫 줄 이전
         line = locate_line(scenes, 6.0)
-        self.assertEqual(line.full_text, "안녕하세요")       # 5.0~8.5 구간
-        self.assertEqual(locate_line(scenes, 99.0).full_text, "다시한번")  # 마지막 유지
+        # 단어 태그 사이 공백 보존(2026-12-14 붙어쓰기 수정 이후 기준)
+        self.assertEqual(line.full_text, "안녕 하세요")      # 5.0~8.5 구간
+        self.assertEqual(locate_line(scenes, 99.0).full_text, "다시 한번")  # 마지막 유지
 
 
 class ComputeFeaturesTest(unittest.TestCase):
@@ -562,6 +564,20 @@ class MvPreviewWidgetDynamicTest(unittest.TestCase):
         self.assertGreaterEqual(frame.height(), 600)
         self.assertLessEqual(min(frame.width(), frame.height()), PREVIEW_MAX_SHORT_SIDE)
 
+    def test_render_context_syncs_resolution_immediately(self):
+        """컨텍스트 주입 직후 디바운스 없이 표시 크기에 맞는 프레임이 나와야 한다."""
+        scenes, _ = parse_lrc_to_scenes(SECTIONED_LRC, audio_duration_s=30.0)
+        w = MvPreviewWidget()
+        w.resize(1600, 900)
+        w.show()
+        _app.processEvents()
+        w.set_render_context(scenes, duration_s=30.0)   # qWait 없이 즉시 측정
+        frame = w.canvas._frame
+        self.assertIsNotNone(frame)
+        desired = w._desired_short_side(w.canvas.width(), w.canvas.height())
+        short_frame = min(frame.width(), frame.height())
+        self.assertLessEqual(abs(short_frame - desired), 2)   # 짝수 치수 보정분
+
     def test_drag_moves_subtitle(self):
         from PySide6.QtCore import Qt, QPoint
         from PySide6.QtTest import QTest
@@ -576,6 +592,82 @@ class MvPreviewWidgetDynamicTest(unittest.TestCase):
         QTest.mouseRelease(w.canvas, Qt.LeftButton, Qt.NoModifier, QPoint(sx, ty))
         _sx, new_y = w.get_sub_position()
         self.assertAlmostEqual(new_y, 50.0, delta=1.0)
+
+
+class LrcSpacingTest(unittest.TestCase):
+    """붙어쓴 Enhanced LRC의 띄어쓰기 보존 (2026-12-14 사용자 신고).
+
+    전사 생성 LRC는 단어 태그 사이 공백 없이 붙어 있어 태그를 그냥 제거하면
+    "안녕하세요테스트곡입니다"처럼 한 줄로 뭉쳐 표시됐다.
+    """
+
+    def test_build_enhanced_lrc_separates_words(self):
+        from core.lrc_parser import build_enhanced_lrc
+        segs = [{"start": 0.5, "text": "안녕하세요 테스트 곡입니다",
+                 "words": [{"word": "안녕하세요", "start": 0.5},
+                           {"word": "테스트", "start": 2.0},
+                           {"word": "곡입니다", "start": 3.5}]}]
+        lrc = build_enhanced_lrc(segs)
+        self.assertIn(">안녕하세요 <00:02.00>테스트 <00:03.50>곡입니다", lrc)
+
+    def test_parse_full_text_has_spaces(self):
+        from core.lrc_parser import parse_lrc_words
+        glued = "[00:00.50]<00:00.50>안녕<00:01.20>하세요<00:02.00>테스트"
+        entries = parse_lrc_words(glued)
+        self.assertEqual(entries[0][3], "안녕 하세요 테스트")
+
+    def test_strip_word_tags_keeps_existing_space(self):
+        from core.lrc_parser import strip_word_tags
+        self.assertEqual(strip_word_tags("<00:00.50>가 <00:01.00>나"), "가 나")
+        self.assertEqual(strip_word_tags("<00:00.50>가<00:01.00>나"), "가 나")
+
+
+class CameraContinuityTest(unittest.TestCase):
+    """온셋 줌/경계 팬의 시간 연속성 (스크럽 시 커버 흔들림 신고).
+
+    구버전은 온셋 순간에 줌이 한 스텝에 최대 8% 점프해 커버가 튄다.
+    """
+
+    def _cam(self, onsets):
+        scenes, _ = parse_lrc_to_scenes(SECTIONED_LRC, audio_duration_s=30.0)
+        feats = FeatureTrack(fps=30, bass_energy=np.zeros(900),
+                             total_energy=np.zeros(900), onsets=list(onsets))
+        return CameraMachine(scenes, feats)
+
+    def test_zoom_step_smooth_dense_onsets(self):
+        cam = self._cam([i * 0.25 for i in range(120)])   # 4Hz 밀도 온셋
+        # 장면 경계는 의도된 줌 리셋이 있으므로 한 장면 내부(5~14.8초)만 측정한다.
+        ts = np.arange(5.0, 14.8, 0.012)
+        zs = [cam.zoom_at(float(t)) for t in ts]
+        steps = np.abs(np.diff(zs))
+        self.assertLess(steps.max(), 0.03)      # 구버전: 0.08 점프
+
+    def test_pan_continuous_at_scene_boundary(self):
+        cam = self._cam([])
+        b = 15.0   # SECTIONED_LRC의 [Chorus] 경계
+        before = cam.pan_offset_x(b - 1e-6)
+        after = cam.pan_offset_x(b + 1e-6)
+        self.assertLess(abs(after - before), 0.005)
+
+
+class SubtitleWrapTest(unittest.TestCase):
+    """긴 자막 줄의 2줄 랩핑 (한 줄에 붙어 보이는 신고)."""
+
+    def test_split_two_lines_near_space_middle(self):
+        out = split_two_lines("가나 다라 마바 사아 자차 카타 타파")
+        self.assertEqual(len(out), 2)
+        self.assertTrue(all(out))
+        self.assertEqual(split_two_lines("한단어"), ["한단어"])
+
+    def test_long_line_renders_without_exception(self):
+        lrc = "[00:05.00]<00:05.00>" + " ".join(
+            f"단어{i}" for i in range(30))
+        scenes, _ = parse_lrc_to_scenes(lrc, audio_duration_s=12.0)
+        opts = CompositorOpts(width=854, height=480, fps=30,
+                              grain=False, vignette=False)
+        r = MvRenderer(scenes, features=None, cover_img=None, opts=opts)
+        img = r.render_frame(6.0)
+        self.assertFalse(img.isNull())
 
 
 class IntegrationExportTest(unittest.TestCase):

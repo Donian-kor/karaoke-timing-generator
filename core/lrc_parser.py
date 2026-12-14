@@ -27,6 +27,19 @@ def frac_from_digits(digits):
     return int(digits) / (1000.0 if len(digits) >= 3 else 100.0)
 
 
+def strip_word_tags(lyric: str) -> str:
+    """Enhanced LRC의 단어 태그를 공백으로 치환하고 연속 공백을 접는다.
+
+    전사 생성 LRC는 단어 태그 사이 공백 없이 붙어 있다(<t>안녕<t>하세요).
+    태그를 그냥 제거하면 "안녕하세요"가 붙어 보이므로 공백으로 치환해
+    표시/렌더 단계에서 띄어쓰기를 보장한다. 원본 공백이 있는 경우 접기로 보존.
+    """
+    # 단어 태그 형식만 매칭한다(WORD_TAG_RE는 단어 텍스트까지 캡처하므로 치환 시
+    # 가사 자체가 사라진다). 태그 위치를 공백으로 바꾼 뒤 연속 공백을 접는다.
+    spaced = WORD_TAG_DETECT_RE.sub(" ", lyric or "")
+    return re.sub(r"\s+", " ", spaced).strip()
+
+
 def fmt_ts(seconds: float) -> str:
     """초 단위 시간을 LRC 타임스탬프 형식(MM:SS.cc)으로 변환한다."""
     if seconds < 0:
@@ -59,13 +72,14 @@ def build_enhanced_lrc(segments):
             if text:
                 lines.append(f"[{ts}]{text}")
             continue
-        parts = [f"[{ts}]"]
+        parts = []
         for w in words:
             wts = fmt_ts(w.get("start", 0.0))
             word = (w.get("word") or "").strip()
             if word:
                 parts.append(f"<{wts}>{word}")
-        lines.append("".join(parts))
+        # 단어 태그 사이에 공백을 넣어 붙어쓰기 방지(렌더/표시 단계와 동일 기준).
+        lines.append(f"[{ts}]" + " ".join(parts))
     return "\n".join(lines) + ("\n" if lines else "")
 
 
@@ -130,8 +144,8 @@ def parse_lrc(text):
         mm, ss, cc, lyric = m.groups()
         start = int(mm) * 60 + int(ss) + frac_from_digits(cc)
         lyric = lyric.strip()
-        # Enhanced LRC: strip <...> word tags for display of full line
-        display = re.sub(r"<[^>]*>", "", lyric).strip()
+        # Enhanced LRC: 단어 태그를 공백 치환해 띄어쓰기를 보장한다.
+        display = strip_word_tags(lyric)
         if not display:
             display = lyric
         lines.append((start, display, lyric))
@@ -175,10 +189,10 @@ def parse_lrc_words(text):
                     words.append((wstart, wend, wtext))
         if not words:
             # fallback: whole line as one word
-            display = re.sub(r"<[^>]*>", "", lyric).strip()
+            display = strip_word_tags(lyric)
             if display:
                 words = [(start, next_start, display)]
-        # full display text
-        full = re.sub(r"<[^>]*>", "", lyric).strip()
+        # full display text: 태그를 공백 치환해 단어 간 띄어쓰기 보장
+        full = strip_word_tags(lyric)
         result.append((start, next_start, words, full))
     return result

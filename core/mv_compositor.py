@@ -30,6 +30,8 @@ ZOOM_DEFAULT = 1.04        # 섹션명 없는 장면의 기본 푸시인
 ZOOM_MAX = 1.24            # 스냅 줌 포함 총 클램프 상한(SNAP_BUMP↑에 따른 헤드룸)
 SNAP_BUMP = 0.08           # 온셋 스냅 줌 추가량 (0.06→0.08: 비트감 강화)
 SNAP_DECAY_SEC = 0.30      # 스냅 줌 감쇠 시간
+SNAP_ATTACK_SEC = 0.05     # 스냅 줌 어택(lift) 시간 — 경계 점프 제거용
+PAN_ATTACK_SEC = 0.04      # 휘핑 팬 어택 시간 — 경계 직후 수평 점프 제거용
 PAN_SHIFT_RATIO = 0.08     # 휘핑 팬 수평 이동량(캔버스 너비 대비)
 PAN_DURATION_SEC = 0.25    # 휘핑 팬 지속(ease-out)
 FLASH_FRAMES = 2           # 장면 경계 화이트 플래시 프레임 수
@@ -143,11 +145,17 @@ class CameraMachine:
             target = ZOOM_CHORUS if "chorus" in name else (
                 ZOOM_VERSE if scene.name else ZOOM_DEFAULT)
             base = 1.0 + (target - 1.0) * prog
+        # 온셋 스냅: 어택(0~50ms 램프) 후 디케이 감쇠의 연속 엔벨로프를 쓴다.
+        # 기존 즉각 점프는 스크럽 시 커버가 8%씩 튈 원인이었다(2026-12-14 신고).
         bump = 0.0
         for o in self._onsets:
             dt = t - o
-            if 0.0 <= dt < SNAP_DECAY_SEC:
-                bump = max(bump, SNAP_BUMP * (1.0 - dt / SNAP_DECAY_SEC))
+            if 0.0 <= dt < SNAP_ATTACK_SEC + SNAP_DECAY_SEC:
+                if dt < SNAP_ATTACK_SEC:
+                    env = dt / SNAP_ATTACK_SEC
+                else:
+                    env = max(0.0, 1.0 - (dt - SNAP_ATTACK_SEC) / SNAP_DECAY_SEC)
+                bump = max(bump, SNAP_BUMP * env)
         return min(ZOOM_MAX, max(1.0, base + bump))
 
     def pan_offset_x(self, t: float) -> float:
@@ -161,6 +169,8 @@ class CameraMachine:
             return 0.0
         frac = dt / PAN_DURATION_SEC
         decay = (1.0 - frac) ** 3                # ease-out: 경계에서 최대 → 0 감쇠
+        # 어택 램프: 경계 직후 즉각 수평 점프(캔버스 너비의 8%)를 막는다.
+        decay *= min(1.0, dt / PAN_ATTACK_SEC)
         direction = 1.0 if idx % 2 == 0 else -1.0
         return direction * PAN_SHIFT_RATIO * decay
 
@@ -209,6 +219,25 @@ def compute_fill_width(fm, full_text: str, words, position: float) -> float:
                 fm.horizontalAdvance(wtext) * frac
         return fm.horizontalAdvance(full_text[:i])
     return fm.horizontalAdvance(full_text)
+
+
+def split_two_lines(text: str):
+    """긴 자막 줄을 공백 기준 중간 지점에서 두 줄로 나눈다.
+
+    나눌 공백이 없으면 [text] 반환. 렌더에서 한 줄에 압축돼 붙어 보이는 것을 막는다.
+    """
+    if " " not in text:
+        return [text]
+    mid = len(text) // 2
+    lo = text.rfind(" ", 0, mid)
+    hi = text.find(" ", mid)
+    cands = [p for p in (lo, hi) if p >= 0]
+    if not cands:
+        return [text]
+    cut = min(cands, key=lambda pos: abs(pos - mid))
+    first = text[:cut].rstrip()
+    second = text[cut + 1:].lstrip()
+    return [first, second] if first and second else [text]
 
 
 class MvRenderer:
@@ -365,19 +394,45 @@ class MvRenderer:
                            Qt.AlignCenter, prev.full_text)
                 p.restore()
 
-        # 현재 줄: 외곽선 스트로크 → 미채움 색 → 채워진 부분 클립 채움
-        path = QPainterPath()
-        path.addText(QPointF(left, baseline_y), font, line.full_text)
+        # 현재 줄: 외곽선 스트로크 → 미채움 색 → 채워진 부분 클립 채움.
+        # 캔버스 너비의 92%를 넘는 줄은 공백 기준 두 줄로 나눠 붙어보이지 않게 한다.
+        lines_txt = [line.full_text]
+        if text_w > o.width * 0.92:
+            split = split_two_lines(line.full_text)
+            if len(split) == 2:
+                lines_txt = split
+        H = fm.height()
+        if len(lines_txt) == 2 and baseline_y + int(H * 0.6) + fm.descent() > o.height:
+            baseline_y -= int(H * 0.45)   # 하단 오버플로 방지
+        left = cx - fm.horizontalAdvance(line.full_text) / 2   # 단일 줄 폴백용
+        baselines, lefts = [], []
+        for i, txt in enumerate(lines_txt):
+            w_i = fm.horizontalAdvance(txt)
+            lefts.append(cx - w_i / 2)
+            if len(lines_txt) == 1:
+                baselines.append(baseline_y)
+            else:
+                baselines.append(baseline_y - int(H * 0.5) if i == 0
+                                 else baseline_y + int(H * 0.6))
         outline_pen = QPen(QColor(o.outline_color), max(2, round(font_px * 0.05)))
         outline_pen.setJoinStyle(Qt.RoundJoin)
-        p.strokePath(path, outline_pen)
-        p.fillPath(path, QColor(o.unfilled_color))
+        paths = []
+        for txt, lx, by in zip(lines_txt, lefts, baselines):
+            path = QPainterPath()
+            path.addText(QPointF(lx, by), font, txt)
+            p.strokePath(path, outline_pen)
+            p.fillPath(path, QColor(o.unfilled_color))
+            paths.append((path, lx, by))
         words = [(w.start_s, w.end_s, w.text) for w in line.words]
         fill_w = compute_fill_width(fm, line.full_text, words, t)
         if fill_w > 0:
+            adv1 = fm.horizontalAdvance(lines_txt[0] + " ") if len(lines_txt) == 2 else 0
+            idx_line = 1 if (len(paths) == 2 and fill_w > adv1) else 0
+            path, lx, by = paths[idx_line]
+            off = fill_w - adv1 if idx_line == 1 else fill_w
             p.save()
-            p.setClipRect(QRectF(left - font_px, baseline_y - fm.ascent() - 4,
-                                 fill_w + font_px * 0.2, fm.height() + 8))
+            p.setClipRect(QRectF(lx - font_px, by - fm.ascent() - 4,
+                                 max(1.0, off + font_px * 0.2), fm.height() + 8))
             p.fillPath(path, QColor(o.fill_color))
             p.restore()
 
