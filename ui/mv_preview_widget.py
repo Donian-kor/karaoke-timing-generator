@@ -13,15 +13,18 @@ from PySide6.QtWidgets import (
     QHBoxLayout, QLabel, QSlider, QVBoxLayout, QWidget,
 )
 
+import time
+
 from core.mv_compositor import CompositorOpts, MvRenderer
 
-# 미리보기 렌더 짧은 변: 캔버스 표시 크기에 동적으로 맞춘다.
-# 상한 1080(측정: 1920x1080 렌더 약 25ms/프레임으로 재생 가능), 하한 270.
-# 고정 저해상도 프레임을 크게 늘리면 깨져 보이므로 표시 크기에 추종시킨다.
+# 미리보기 렌더 짧은 변: 캔버스 표시 크기(디바이스 픽셀)에 동적으로 맞춘다.
+# 상한 2160: 측정 결과 렌더 비용은 화질에 비례해 선형(단변 2160에서 약 14ms/프레임,
+# 전 효과 기준)이므로 고해상도 추종이 가능하다. 프레임 예산 초과 시에만 자동 강하한다.
 PREVIEW_MIN_SHORT_SIDE = 270
-PREVIEW_MAX_SHORT_SIDE = 1080
+PREVIEW_MAX_SHORT_SIDE = 2160
 PREVIEW_SHORT_SIDE = 480   # 초기값(첫 리사이즈 전)
 RESIZE_DEBOUNCE_MS = 200
+ADAPTIVE_FRAME_BUDGET_MS = 45.0   # 이 초과 시 미리보기 해상도를 한 단계 강하
 
 # 자막 드래그 히트 밴드: 기준선 Y ± 이 비율(캔버스 높이 대비 %).
 # 7%는 폰트 크기/라인 오프셋을 못 잡는 경우가 있어 9%로 확대(2026-12-14 신고).
@@ -133,6 +136,8 @@ class MvPreviewWidget(QWidget):
         self._engine = None   # attach_engine으로 주입된 PlaybackEngine
         self._preview_short_side = PREVIEW_SHORT_SIDE
         self._pending_short_side = None
+        self._last_render_ms = None      # 직전 프레임 렌더 비용(적응형 강하 판단용)
+        self._adaptive_shrunk = False    # 리사이즈 이벤트당 1회 강하 가드
         self._resize_timer = QTimer(self)
         self._resize_timer.setSingleShot(True)
         self._resize_timer.setInterval(RESIZE_DEBOUNCE_MS)
@@ -192,6 +197,7 @@ class MvPreviewWidget(QWidget):
         if self.canvas.width() > 1 and self.canvas.height() > 1:
             self._preview_short_side = self._desired_short_side(
                 self.canvas.width(), self.canvas.height())
+            self._adaptive_shrunk = False
         self._rebuild_renderer()
 
     def apply_opts(self, opts: CompositorOpts):
@@ -240,6 +246,7 @@ class MvPreviewWidget(QWidget):
         if desired is None or desired == self._preview_short_side:
             return
         self._preview_short_side = desired
+        self._adaptive_shrunk = False
         self._rebuild_renderer()
 
     def _rebuild_renderer(self):
@@ -267,6 +274,15 @@ class MvPreviewWidget(QWidget):
         except Exception:
             self._renderer = None
         self._render_current()
+        # 프레임 예산 초과 시에만 해상도를 한 단계 강하한다(이벤트당 1회, 재귀 가드).
+        if (self._last_render_ms is not None
+                and self._last_render_ms > ADAPTIVE_FRAME_BUDGET_MS
+                and self._preview_short_side > PREVIEW_MIN_SHORT_SIDE * 1.5
+                and not self._adaptive_shrunk):
+            self._adaptive_shrunk = True
+            self._preview_short_side = max(
+                PREVIEW_MIN_SHORT_SIDE, int(self._preview_short_side * 0.7))
+            self._rebuild_renderer()
 
     def _render_current(self):
         t_ms = self._current_ms
@@ -282,7 +298,9 @@ class MvPreviewWidget(QWidget):
             return
         t = t_ms / 1000.0
         try:
+            t0 = time.perf_counter()
             img = self._renderer.render_frame(t)
+            self._last_render_ms = (time.perf_counter() - t0) * 1000.0
             self.canvas.set_frame(img)
         except Exception as e:
             self.canvas.set_placeholder(f"렌더 오류: {e}")
